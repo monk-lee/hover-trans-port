@@ -4,6 +4,14 @@ import { defineConfig } from "vite";
 
 const srcRoot = resolve(__dirname, "src");
 
+// macOS can miss events for content scripts tracked via addWatchFile.
+// Vite 8.1 reads chokidar options and converts them to Rolldown's watcher.
+const watchInterval = 300;
+const macWatch = {
+  chokidar: { usePolling: true, interval: watchInterval },
+  watcher: { usePolling: true, pollInterval: watchInterval }
+};
+
 export default defineConfig({
   root: srcRoot,
   plugins: [{
@@ -41,6 +49,7 @@ export default defineConfig({
     emptyOutDir: true,
     sourcemap: true,
     rollupOptions: {
+      watch: process.platform === "darwin" ? macWatch : undefined,
       input: {
         popup: resolve(srcRoot, "popup.html"),
         options: resolve(srcRoot, "options.html"),
