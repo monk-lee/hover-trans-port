@@ -1,10 +1,40 @@
-import { resolve } from "node:path";
+import { basename, resolve } from "node:path";
+import { build as bundle } from "esbuild";
 import { defineConfig } from "vite";
 
 const srcRoot = resolve(__dirname, "src");
 
 export default defineConfig({
   root: srcRoot,
+  plugins: [{
+    // MV3 content scripts cannot import shared chunks. Emit a standalone
+    // script in the same build that owns dist, including watch rebuilds.
+    name: "content-script",
+    async buildStart() {
+      const result = await bundle({
+        absWorkingDir: srcRoot,
+        entryPoints: ["content/content-script.ts"],
+        outfile: "../dist/content/content-script.js",
+        format: "iife",
+        target: "es2022",
+        bundle: true,
+        minify: true,
+        sourcemap: true,
+        metafile: true,
+        write: false
+      });
+      for (const input of Object.keys(result.metafile.inputs)) {
+        this.addWatchFile(resolve(srcRoot, input));
+      }
+      for (const file of result.outputFiles) {
+        this.emitFile({
+          type: "asset",
+          fileName: "content/" + basename(file.path),
+          source: file.contents
+        });
+      }
+    }
+  }],
   publicDir: resolve(__dirname, "public"),
   build: {
     outDir: resolve(__dirname, "dist"),

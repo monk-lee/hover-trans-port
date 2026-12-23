@@ -77,3 +77,17 @@ fn clear_returns_deleted_row_count() {
 
     assert_eq!(cache.clear().unwrap().deleted_rows, 2);
 }
+
+#[test]
+fn recently_used_text_survives_expiry() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("cache.sqlite");
+    let day = 86_400_000;
+    let key = create_translation_cache_key(ProviderId::Codex, "model", "Korean", "Hello");
+    let cache = |days: i64| SqliteTranslationCache::new(path.clone(), move || days * day);
+    cache(0).write(&key, "안녕").unwrap();
+    assert!(cache(29).lookup(&key).unwrap().is_some());
+    assert!(cache(31).lookup(&key).unwrap().is_some());
+    assert!(cache(61).lookup(&key).unwrap().is_none());
+    assert_eq!(cache(61).clear().unwrap().deleted_rows, 0);
+}

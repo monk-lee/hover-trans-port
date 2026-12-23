@@ -52,17 +52,21 @@ For update, uninstall, inspect-first install, diagnostics, and troubleshooting d
 1. Open a normal page with readable text.
 2. Select text, or hover a paragraph, list item, or heading.
 3. Press the configured trigger hotkey. The default is pressing and releasing left Control by itself.
-4. Wait for the inline translation.
+4. Read the inline translation or selection bubble. Press the hotkey again to hide a successful result or retry a failed translation.
+
+Changing the target language, provider or model clears displayed web translations. Turning off the extension releases its hotkey and stops new translation requests.
 
 Common browser and editing shortcuts such as Ctrl+C or Ctrl+F are blocked from trigger recording.
 
 ## Use YouTube Subtitles
 
 1. Open a YouTube watch page whose video already has YouTube-provided captions or automatic captions.
-2. Click the HoverTransPort subtitle control in the YouTube player controls.
+2. Turn on captions with the YouTube player’s CC button.
 3. Confirm the prompt to translate the video's captions into your configured target language.
 4. Wait while subtitle chunks are translated. The first translated chunk can start playback while later chunks continue in the background.
 5. Toggle the translated subtitle overlay from the same player control.
+
+The extension starts playback once when the first result is ready. Pausing afterward keeps the video paused. Switching videos or disabling the extension cancels the remaining segments. A call already sent to a CLI may still finish.
 
 HoverTransPort does not transcribe audio, run OCR, or generate captions for videos that have no YouTube caption track. If YouTube already offers a caption track in your target language, the extension does not ask to translate it.
 

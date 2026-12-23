@@ -66,6 +66,27 @@ function createAnnotation(
   return annotation;
 }
 
+// Hovering a visible parent must not include hidden or editable descendants.
+export function isExcludedFromHover(element: Element): boolean {
+  if (
+    element.matches(
+      `script, style, noscript, template, input, textarea, select, option, [hidden], [data-hover-trans-port-bubble], ${INLINE_TRANSLATION_SELECTOR}`
+    ) ||
+    (element instanceof HTMLElement && element.isContentEditable)
+  ) {
+    return true;
+  }
+
+  const style = window.getComputedStyle(element);
+  return (
+    style.display === "none" ||
+    style.visibility === "hidden" ||
+    style.visibility === "collapse" ||
+    style.contentVisibility === "hidden" ||
+    style.opacity === "0"
+  );
+}
+
 export function serializeElementWithInlineAnnotations(
   element: Element
 ): SerializedInlineContent {
@@ -80,8 +101,12 @@ export function serializeElementWithInlineAnnotations(
       return "";
     }
 
-    if (node.matches(INLINE_TRANSLATION_SELECTOR)) {
+    if (isExcludedFromHover(node)) {
       return "";
+    }
+
+    if (node.tagName === "BR") {
+      return " ";
     }
 
     if (!isSupportedInlineElement(node)) {

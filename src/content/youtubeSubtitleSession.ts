@@ -1,3 +1,11 @@
+import { createRequestId } from "../shared/requestId";
+import {
+  getCurrentYouTubeVideoId,
+  getNativeSubtitleButton,
+  isYouTubeHost,
+  readActiveCaptionTrack,
+  readYouTubePlayerResponse
+} from "./youtubePlayer";
 import type {
   DebugLogFields,
   ExtensionRequest,
@@ -9,8 +17,19 @@ import type {
   SubtitleTranslationCacheResponse,
   SubtitleTranslationResultResponse
 } from "../shared/messages";
-import type { ProviderId, ProviderSelection } from "../shared/providers";
-import { createTranslationModelResolver } from "../shared/options";
+import type { ProviderSelection } from "../shared/providers";
+import {
+  createTranslationModelResolver,
+  DEFAULT_TARGET_LANG,
+  getBrowserDefaultTargetLang,
+  normalizeCacheEnabled,
+  normalizeDebugLogging,
+  normalizeEnabled,
+  normalizeProvider,
+  normalizeTargetLang,
+  normalizeYouTubeSubtitleTimeoutMs,
+  type StoredOptions
+} from "../shared/options";
 import {
   createSubtitleSourceTimelineHash,
   createSubtitleTrackIdentity,
@@ -18,7 +37,6 @@ import {
   SUBTITLE_TRANSLATION_PROMPT_VERSION,
   type TranslatedSubtitleCue,
   type YouTubeCaptionTrack,
-  type YouTubeCaptionTrackKind,
   type YouTubeSubtitleCue
 } from "../shared/youtubeSubtitles";
 import {
@@ -27,54 +45,12 @@ import {
   isCaptionTrackLanguageTarget,
   selectCaptionTrackCandidates
 } from "./youtubeCaptionTracks";
-import {
-  fetchYouTubeTranscript,
-  fetchYouTubeTranscriptFromTranscriptPanel,
-  fetchYouTubeTranscriptPanel
-} from "./youtubeTranscriptFetch";
 import { YouTubeSubtitleOverlay } from "./youtubeSubtitleOverlay";
 import { YouTubeSubtitlePrompt } from "./youtubeSubtitlePrompt";
+import { loadSubtitleCues, type TranscriptSources } from "./youtubeSubtitleSource";
 
-type FetchYouTubeTranscript = typeof fetchYouTubeTranscript;
-type FetchYouTubeTranscriptPanel = typeof fetchYouTubeTranscriptPanel;
-type FetchYouTubeTranscriptFromPanelDom =
-  typeof fetchYouTubeTranscriptFromTranscriptPanel;
+type SessionDeps = TranscriptSources & { getPlayerResponse?: () => unknown };
 
-type StoredOptions = {
-  hoverTransPort?: {
-    provider?: string;
-    codexModel?: string;
-    modelsByProvider?: Partial<Record<ProviderId, string>>;
-    targetLang?: string;
-    timeoutMs?: number | string;
-    youtubeSubtitleTimeoutMs?: number | string;
-    cacheEnabled?: boolean;
-    debugLogging?: boolean;
-  };
-};
-
-type SessionDeps = {
-  getPlayerResponse?: () => unknown;
-  fetchTranscript?: FetchYouTubeTranscript;
-  fetchTranscriptPanel?: FetchYouTubeTranscriptPanel;
-  fetchTranscriptFromPanelDom?: FetchYouTubeTranscriptFromPanelDom;
-};
-
-const DEFAULT_PROVIDER: ProviderSelection = "codex";
-const DEFAULT_TARGET_LANG = "Korean";
-const DEFAULT_YOUTUBE_SUBTITLE_TIMEOUT_MS = 60000;
-const MIN_TIMEOUT_MS = 5000;
-const MAX_TIMEOUT_MS = 120000;
-const DEFAULT_CACHE_ENABLED = true;
-const DEFAULT_DEBUG_LOGGING = false;
-const PROVIDER_SELECTIONS = new Set<ProviderSelection>([
-  "codex",
-  "claude",
-  "gemini",
-  "opencode",
-  "antigravity",
-  "auto"
-]);
 const resolveTranslationModel = createTranslationModelResolver(async (provider) => {
   const response = await chrome.runtime.sendMessage<ExtensionRequest, ExtensionResponse>({
     type: "GET_PROVIDER_MODELS",
@@ -86,25 +62,11 @@ const resolveTranslationModel = createTranslationModelResolver(async (provider) 
   }
   return (response.ok ? response.catalog : response.fallbackCatalog).defaultModel || "default";
 });
-const LOCALE_TARGET_LANG_BY_PREFIX: Record<string, string> = {
-  ko: "Korean",
-  en: "English",
-  ja: "Japanese",
-  zh: "Chinese",
-  es: "Spanish"
-};
 
-type CurrentSubtitleSource = {
-  videoId: string;
+type CurrentSubtitleSource = Omit<PendingSubtitleSource, "trackCandidates"> & {
   cues: YouTubeSubtitleCue[];
   sourceTimelineHash: string;
   sourceTrackIdentity: string;
-  targetLang: string;
-  provider: ProviderSelection;
-  model: string;
-  timeoutMs: number;
-  cacheEnabled: boolean;
-  debugLogging: boolean;
 };
 
 type PendingSubtitleSource = {
@@ -117,14 +79,6 @@ type PendingSubtitleSource = {
   cacheEnabled: boolean;
   debugLogging: boolean;
 };
-
-type ActiveCaptionTrack = {
-  languageCode: string;
-  kind?: YouTubeCaptionTrackKind;
-};
-
-let startedSession: YouTubeSubtitleSession | null = null;
-let refreshTimer: number | null = null;
 
 export class YouTubeSubtitleSession {
   private readonly declinedVideoIds = new Set<string>();
@@ -140,15 +94,17 @@ export class YouTubeSubtitleSession {
   private nativeSubtitleButton: HTMLButtonElement | null = null;
   private debugLogWriteQueue: Promise<void> = Promise.resolve();
   private refreshSequence = 0;
+  private videoId: string | null = null;
+  private preparedSource: PendingSubtitleSource | null = null;
+  private refreshing: Promise<void> | null = null;
+  private sourceController = new AbortController();
   private stopped = false;
-  private translationInFlight = false;
   private activeTranslationRequestId: string | null = null;
-  private resumePlaybackAfterFirstSubtitleChunk = false;
-  private resumedPlaybackForActiveRequest = false;
+  private playbackPending = false;
   private subtitleTranslationErrorMessage: string | null = null;
   private lastOverlayDebugSignature: string | null = null;
   private readonly handleVideoTimeUpdate = () => {
-    if (!this.stopped && this.video) {
+    if (this.isCurrentVideo() && this.video) {
       this.overlay.update(this.video.currentTime);
     }
   };
@@ -170,40 +126,86 @@ export class YouTubeSubtitleSession {
     chrome.runtime.onMessage.addListener(this.handleRuntimeMessage);
   }
 
+  private get translationInFlight(): boolean {
+    return this.activeTranslationRequestId !== null;
+  }
+
+  private isCurrentVideo(): boolean {
+    return !this.stopped && this.videoId !== null &&
+      this.videoId === getCurrentYouTubeVideoId() &&
+      this.video === document.querySelector("video");
+  }
+
+  private isActive(requestId: string): boolean {
+    return this.activeTranslationRequestId === requestId && this.isCurrentVideo();
+  }
+
+  reset(notifyBackground = true): void {
+    ++this.refreshSequence;
+    this.sourceController.abort();
+    this.sourceController = new AbortController();
+    this.refreshing = null;
+    const requestId = this.activeTranslationRequestId;
+    this.activeTranslationRequestId = null;
+    if (requestId && notifyBackground) {
+      void chrome.runtime.sendMessage<ExtensionRequest, ExtensionResponse>({
+        type: "CANCEL_SUBTITLE_TRANSLATION", requestId
+      }).catch(() => undefined);
+    }
+    this.current = null;
+    this.pending = null;
+    this.preparedSource = null;
+    this.translatedCues = null;
+    this.subtitleTranslationErrorMessage = null;
+    this.lastOverlayDebugSignature = null;
+    this.playbackPending = false;
+    this.overlay.clear();
+    this.prompt.setState({ status: "hidden" });
+    this.bindNativeSubtitleButton(null);
+    this.bindVideo(null);
+    this.videoId = null;
+  }
+
   async refresh(): Promise<void> {
-    if (this.stopped) {
-      return;
-    }
-
-    const sequence = (this.refreshSequence += 1);
+    if (this.stopped) return;
     const videoId = getCurrentYouTubeVideoId();
-    const playerRoot =
-      document.querySelector(".html5-video-player") ?? document.body;
     const video = document.querySelector("video");
-    const nativeSubtitleButton = getNativeSubtitleButton();
-
-    if (!videoId || !(video instanceof HTMLVideoElement)) {
-      return;
+    if (this.videoId !== videoId || (this.video && this.video !== video)) {
+      this.reset();
     }
-
-    this.prompt.mount(playerRoot);
-    this.overlay.mount(playerRoot);
-    this.bindVideo(video);
-    this.bindNativeSubtitleButton(nativeSubtitleButton);
-
-    if (this.translationInFlight) {
-      return;
-    }
-
+    if (!videoId || !(video instanceof HTMLVideoElement)) return;
+    this.videoId = videoId;
+    if (this.refreshing) return this.refreshing;
+    const task = this.refreshSource(videoId, video, ++this.refreshSequence);
+    this.refreshing = task;
     try {
-      const options = (await chrome.storage.local.get(
-        "hoverTransPort"
-      )) as StoredOptions;
+      await task;
+    } finally {
+      if (this.refreshing === task) this.refreshing = null;
+    }
+  }
+
+  private async refreshSource(videoId: string, video: HTMLVideoElement, sequence: number): Promise<void> {
+    try {
+      const options = (await chrome.storage.local.get("hoverTransPort")) as StoredOptions;
+      if (sequence !== this.refreshSequence || videoId !== getCurrentYouTubeVideoId()) return;
       const storedOptions = options.hoverTransPort;
+      if (!normalizeEnabled(storedOptions?.enabled)) {
+        this.reset();
+        return;
+      }
+
+      const playerRoot = document.querySelector(".html5-video-player") ?? document.body;
+      this.prompt.mount(playerRoot);
+      this.overlay.mount(playerRoot);
+      this.bindVideo(video);
+      this.bindNativeSubtitleButton(getNativeSubtitleButton());
+      if (this.translationInFlight) return;
+
       const provider = normalizeProvider(storedOptions?.provider);
       const targetLang = normalizeTargetLang(
         storedOptions?.targetLang,
-        getBrowserTargetLang([navigator.language])
+        getBrowserDefaultTargetLang()
       );
       const cacheEnabled = normalizeCacheEnabled(storedOptions?.cacheEnabled);
       const timeoutMs = normalizeYouTubeSubtitleTimeoutMs(
@@ -214,16 +216,22 @@ export class YouTubeSubtitleSession {
       const tracks = extractCaptionTracksFromPlayerResponse(
         this.deps.getPlayerResponse?.() ?? readYouTubePlayerResponse()
       );
+      // During SPA navigation the old player response can outlive its URL.
+      const currentTracks = tracks.filter((track) => {
+        const id = new URL(track.baseUrl).searchParams.get("v");
+        return !id || id === videoId;
+      });
       const activeTrack = readActiveCaptionTrack(video);
       const activeTrackIsTarget = Boolean(
         activeTrack &&
           isCaptionLanguageTarget(activeTrack.languageCode, targetLang)
       );
-      const targetTrackAvailable = tracks.some((track) =>
+      const targetTrackAvailable = currentTracks.some((track) =>
         isCaptionTrackLanguageTarget(track, targetLang)
       );
 
       if (activeTrackIsTarget || targetTrackAvailable) {
+        this.preparedSource = null;
         this.current = null;
         this.pending = null;
         this.translatedCues = null;
@@ -235,13 +243,14 @@ export class YouTubeSubtitleSession {
       }
 
       const trackCandidates = selectCaptionTrackCandidates({
-        tracks,
+        tracks: currentTracks,
         activeLanguageCode: activeTrack?.languageCode,
         activeKind: activeTrack?.kind,
         targetLang
       });
 
       if (trackCandidates.length === 0) {
+        this.preparedSource = null;
         this.current = null;
         this.pending = null;
         this.translatedCues = null;
@@ -259,7 +268,7 @@ export class YouTubeSubtitleSession {
       }
 
       const model = await resolveTranslationModel(storedOptions, provider);
-      if (sequence !== this.refreshSequence || this.stopped) {
+      if (sequence !== this.refreshSequence || !this.isCurrentVideo() || this.translationInFlight) {
         return;
       }
       const pendingSource: PendingSubtitleSource = {
@@ -272,40 +281,40 @@ export class YouTubeSubtitleSession {
         cacheEnabled,
         debugLogging
       };
-      const previousPending = this.pending;
-      this.pending = pendingSource;
-
-      if (
-        !this.current &&
-        isSamePendingSubtitleSource(previousPending, pendingSource)
-      ) {
+      if (isSamePendingSubtitleSource(this.preparedSource, pendingSource)) {
         this.syncNativeSubtitleButtonState();
         return;
       }
 
-      const loadedSource = await this.loadCurrentSubtitleSource(pendingSource, {
-        allowTranscriptPanelDom: false,
-        allowTranscriptPanelApi: false
-      });
+      this.current = null;
+      this.pending = null;
+      this.preparedSource = null;
+      this.translatedCues = null;
+      this.subtitleTranslationErrorMessage = null;
+      this.lastOverlayDebugSignature = null;
+      this.overlay.clear();
+      this.prompt.setState({ status: "hidden" });
+      const loadedSource = await this.loadCurrentSubtitleSource(pendingSource, false);
 
       if (sequence !== this.refreshSequence) {
         return;
       }
 
+      if (!this.isCurrentVideo()) return;
+      this.preparedSource = pendingSource;
       if (!loadedSource) {
-        this.current = null;
+        this.pending = pendingSource;
         this.syncNativeSubtitleButtonState();
         return;
       }
 
-      const sourceChanged = !isSameSubtitleSource(this.current, loadedSource);
       this.current = loadedSource;
       this.pending = null;
 
       if (cacheEnabled) {
         const cacheResponse = await this.lookupCache(this.current);
 
-        if (sequence !== this.refreshSequence) {
+        if (sequence !== this.refreshSequence || !this.isCurrentVideo() || this.translationInFlight) {
           return;
         }
 
@@ -323,22 +332,16 @@ export class YouTubeSubtitleSession {
         }
       }
 
-      if (sourceChanged) {
-        this.subtitleTranslationErrorMessage = null;
-        this.translatedCues = null;
-        this.lastOverlayDebugSignature = null;
-        this.overlay.clear();
-      }
-
       this.syncNativeSubtitleButtonState();
     } catch (error) {
       if (isExtensionContextInvalidated(error)) {
-        this.stop();
+        this.stop(false);
         return;
       }
 
-      if (sequence === this.refreshSequence) {
+      if (sequence === this.refreshSequence && this.isCurrentVideo() && !this.translationInFlight) {
         this.current = null;
+        this.preparedSource = null;
         this.prompt.setState(
           this.isNativeSubtitleButtonOn()
             ? {
@@ -352,28 +355,48 @@ export class YouTubeSubtitleSession {
   }
 
   async acceptTranslation(): Promise<void> {
-    if (this.stopped || this.translationInFlight) {
-      return;
-    }
+    if (!this.isCurrentVideo() || this.translationInFlight || (!this.current && !this.pending)) return;
 
-    this.translationInFlight = true;
-
+    const requestId = createRequestId();
+    this.activeTranslationRequestId = requestId;
     try {
-      await this.runAcceptTranslation();
+      const options = (await chrome.storage.local.get("hoverTransPort")) as StoredOptions;
+      if (!this.isActive(requestId)) return;
+      if (!normalizeEnabled(options.hoverTransPort?.enabled)) {
+        this.reset();
+        return;
+      }
+      await this.runAcceptTranslation(requestId);
+    } catch (error) {
+      if (isExtensionContextInvalidated(error)) {
+        this.stop(false);
+      } else if (this.isActive(requestId)) {
+        this.showSubtitleTranslationError("자막 번역 요청을 처리하지 못했습니다.");
+        await this.resumeOnce(requestId);
+      }
     } finally {
-      this.translationInFlight = false;
+      if (this.activeTranslationRequestId === requestId) {
+        this.activeTranslationRequestId = null;
+        this.playbackPending = false;
+        if (!this.isNativeSubtitleButtonOn()) this.syncNativeSubtitleButtonState();
+      }
     }
   }
 
-  private async runAcceptTranslation(): Promise<void> {
-    const video = this.video ?? document.querySelector("video");
-    const wasPlaying = Boolean(video && !video.paused);
-    const shouldStartPlaybackAfterSubtitleReady = Boolean(video);
-    video?.pause();
+  private async resumeOnce(requestId: string): Promise<void> {
+    if (!this.isActive(requestId) || !this.playbackPending) return;
+    this.playbackPending = false;
+    await this.video?.play().catch(() => undefined);
+  }
+
+  private async runAcceptTranslation(requestId: string): Promise<void> {
+    const video = this.video;
+    if (!video) return;
+    const wasPlaying = !video.paused;
+    this.playbackPending = true;
+    video.pause();
     const resumePlaybackIfNeeded = async (): Promise<void> => {
-      if (wasPlaying) {
-        await video?.play().catch(() => undefined);
-      }
+      if (wasPlaying) await this.resumeOnce(requestId);
     };
     this.subtitleTranslationErrorMessage = null;
     this.writeDebugEvent("youtube.subtitle.accept", {
@@ -399,14 +422,13 @@ export class YouTubeSubtitleSession {
       });
 
       try {
-        this.current = await this.loadCurrentSubtitleSource(this.pending, {
-          allowTranscriptPanelDom: true,
-          allowTranscriptPanelApi: true,
-          preferTranscriptPanelDom: true
-        });
+        const loaded = await this.loadCurrentSubtitleSource(this.pending, true);
+        if (!this.isActive(requestId)) return;
+        this.current = loaded;
       } catch (error) {
+        if (!this.isActive(requestId)) return;
         if (isExtensionContextInvalidated(error)) {
-          this.stop();
+          this.stop(false);
           return;
         }
 
@@ -458,6 +480,7 @@ export class YouTubeSubtitleSession {
           });
         }
 
+        if (!this.isActive(requestId)) return;
         if (cacheResponse) {
           this.writeDebugEvent("youtube.subtitle.cache_lookup_result", {
             ok: cacheResponse.ok,
@@ -470,9 +493,7 @@ export class YouTubeSubtitleSession {
         if (cacheResponse?.ok && cacheResponse.cached) {
           this.activate(cacheResponse.cues);
 
-          if (shouldStartPlaybackAfterSubtitleReady) {
-            await video?.play().catch(() => undefined);
-          }
+          await this.resumeOnce(requestId);
           return;
         }
       }
@@ -495,14 +516,7 @@ export class YouTubeSubtitleSession {
       cacheEnabled: this.current.cacheEnabled
     });
 
-    const requestId = createRequestId();
-    const currentTimeMs = video
-      ? Math.round(video.currentTime * 1000)
-      : undefined;
-    this.activeTranslationRequestId = requestId;
-    this.resumePlaybackAfterFirstSubtitleChunk =
-      shouldStartPlaybackAfterSubtitleReady;
-    this.resumedPlaybackForActiveRequest = false;
+    const currentTimeMs = Math.round(video.currentTime * 1000);
     let response: SubtitleTranslationResultResponse;
 
     try {
@@ -526,14 +540,12 @@ export class YouTubeSubtitleSession {
         debugLogging: this.current.debugLogging
       });
     } catch (error) {
+      if (!this.isActive(requestId)) return;
       if (isExtensionContextInvalidated(error)) {
-        this.activeTranslationRequestId = null;
-        this.stop();
+        this.stop(false);
         return;
       }
 
-      this.activeTranslationRequestId = null;
-      this.resumePlaybackAfterFirstSubtitleChunk = false;
       this.writeDebugEvent("youtube.subtitle.translation_error", {
         message: formatDebugError(error)
       });
@@ -542,6 +554,12 @@ export class YouTubeSubtitleSession {
       return;
     }
 
+    if (!this.isActive(requestId)) return;
+    if (!response || response.requestId !== requestId) {
+      this.showSubtitleTranslationError("자막 번역 결과를 받지 못했습니다.");
+      await resumePlaybackIfNeeded();
+      return;
+    }
     this.writeDebugEvent("youtube.subtitle.translation_result", {
       ok: response.ok,
       cached: response.ok ? response.cached : false,
@@ -553,9 +571,6 @@ export class YouTubeSubtitleSession {
       message: response.message ?? null,
       elapsedMs: response.ok ? response.elapsedMs : response.elapsedMs ?? null
     });
-    this.activeTranslationRequestId = null;
-    this.resumePlaybackAfterFirstSubtitleChunk = false;
-
     if (response.type === "SUBTITLE_TRANSLATION_RESULT" && response.ok) {
       this.subtitleTranslationErrorMessage = null;
       this.activate(response.cues);
@@ -568,9 +583,7 @@ export class YouTubeSubtitleSession {
         });
       }
 
-      if (shouldStartPlaybackAfterSubtitleReady) {
-        await video?.play().catch(() => undefined);
-      }
+      await this.resumeOnce(requestId);
       return;
     }
 
@@ -584,9 +597,7 @@ export class YouTubeSubtitleSession {
         message: this.subtitleTranslationErrorMessage
       });
 
-      if (shouldStartPlaybackAfterSubtitleReady) {
-        await video?.play().catch(() => undefined);
-      }
+      await this.resumeOnce(requestId);
       return;
     }
 
@@ -600,16 +611,15 @@ export class YouTubeSubtitleSession {
 
   private async loadCurrentSubtitleSource(
     pendingSource: PendingSubtitleSource,
-    options: {
-      allowTranscriptPanelDom: boolean;
-      allowTranscriptPanelApi: boolean;
-      preferTranscriptPanelDom?: boolean;
-    }
+    accepted: boolean
   ): Promise<CurrentSubtitleSource | null> {
-    const loaded = await this.loadSubtitleCues(
+    const loaded = await loadSubtitleCues(
       pendingSource.videoId,
       pendingSource.trackCandidates,
-      options
+      accepted,
+      this.deps,
+      this.sourceController.signal,
+      (event, fields) => this.writeDebugEvent(event, fields)
     );
 
     if (!loaded) {
@@ -628,119 +638,6 @@ export class YouTubeSubtitleSession {
       cacheEnabled: pendingSource.cacheEnabled,
       debugLogging: pendingSource.debugLogging
     };
-  }
-
-  private async loadSubtitleCues(
-    videoId: string,
-    trackCandidates: YouTubeCaptionTrack[],
-    options: {
-      allowTranscriptPanelDom: boolean;
-      allowTranscriptPanelApi: boolean;
-      preferTranscriptPanelDom?: boolean;
-    }
-  ): Promise<{ track: YouTubeCaptionTrack; cues: YouTubeSubtitleCue[] } | null> {
-    const panelTrack = createTranscriptPanelTrack(videoId, trackCandidates[0]);
-    let triedPreferredTranscriptPanelDom = false;
-
-    if (options.preferTranscriptPanelDom) {
-      triedPreferredTranscriptPanelDom = true;
-      const fetchFromPanelDom =
-        this.deps.fetchTranscriptFromPanelDom ??
-        fetchYouTubeTranscriptFromTranscriptPanel;
-      const panelDomCues = await fetchFromPanelDom({
-        onDebug: (event, fields = {}) => {
-          this.writeDebugEvent(event, { ...fields, videoId });
-        }
-      });
-
-      if (panelDomCues.length > 0) {
-        return { track: panelTrack, cues: panelDomCues };
-      }
-    }
-
-    let sawEmptyTranscript = false;
-    let lastTranscriptError: unknown = null;
-    const fetchTranscript = this.deps.fetchTranscript ?? fetchYouTubeTranscript;
-
-    for (const [index, candidate] of trackCandidates.entries()) {
-      try {
-        const candidateCues = await fetchTranscript(candidate);
-        this.writeDebugEvent("youtube.subtitle.timedtext_fetch_result", {
-          videoId,
-          trackIndex: index,
-          trackCandidateCount: trackCandidates.length,
-          trackIdentity: createSubtitleTrackIdentity(candidate),
-          languageCode: candidate.languageCode,
-          kind: candidate.kind,
-          cueCount: candidateCues.length,
-          error: null
-        });
-
-        if (candidateCues.length > 0) {
-          return { track: candidate, cues: candidateCues };
-        }
-
-        sawEmptyTranscript = true;
-      } catch (error) {
-        lastTranscriptError = error;
-        this.writeDebugEvent("youtube.subtitle.timedtext_fetch_result", {
-          videoId,
-          trackIndex: index,
-          trackCandidateCount: trackCandidates.length,
-          trackIdentity: createSubtitleTrackIdentity(candidate),
-          languageCode: candidate.languageCode,
-          kind: candidate.kind,
-          cueCount: 0,
-          error: formatDebugError(error)
-        });
-      }
-    }
-
-    let panelCues: YouTubeSubtitleCue[] = [];
-
-    if (options.allowTranscriptPanelApi) {
-      try {
-        panelCues = await (
-          this.deps.fetchTranscriptPanel ?? fetchYouTubeTranscriptPanel
-        )();
-        this.writeDebugEvent("youtube.subtitle.panel_api_result", {
-          videoId,
-          cueCount: panelCues.length,
-          error: null
-        });
-      } catch (error) {
-        this.writeDebugEvent("youtube.subtitle.panel_api_result", {
-          videoId,
-          cueCount: 0,
-          error: formatDebugError(error)
-        });
-      }
-    }
-
-    if (panelCues.length > 0) {
-      return { track: panelTrack, cues: panelCues };
-    }
-
-    if (options.allowTranscriptPanelDom && !triedPreferredTranscriptPanelDom) {
-      const panelDomCues = await (
-        this.deps.fetchTranscriptFromPanelDom ??
-        fetchYouTubeTranscriptFromTranscriptPanel
-      )({
-        onDebug: (event, fields = {}) => {
-          this.writeDebugEvent(event, { ...fields, videoId });
-        }
-      });
-
-      if (panelDomCues.length > 0) {
-        return { track: panelTrack, cues: panelDomCues };
-      }
-    }
-
-    if (!sawEmptyTranscript && lastTranscriptError) {
-      throw lastTranscriptError;
-    }
-
-    return null;
   }
 
   private writeDebugEvent(event: string, fields: DebugLogFields = {}): void {
@@ -836,6 +733,7 @@ export class YouTubeSubtitleSession {
       this.translatedCues ?? [],
       cues
     );
+    if (!this.isNativeSubtitleButtonOn()) return;
     this.overlay.setCues(this.translatedCues);
     this.handleVideoTimeUpdate();
   }
@@ -857,13 +755,11 @@ export class YouTubeSubtitleSession {
       "requestId" | "currentChunk" | "totalChunks"
     >
   ): void {
-    if (
-      !this.translationInFlight ||
-      message.requestId !== this.activeTranslationRequestId
-    ) {
+    if (!this.isActive(message.requestId)) {
       return;
     }
 
+    if (!this.isNativeSubtitleButtonOn()) return;
     const currentChunk = Math.max(1, Math.round(message.currentChunk));
     const totalChunks = Math.max(currentChunk, Math.round(message.totalChunks));
     this.prompt.setState({
@@ -875,18 +771,13 @@ export class YouTubeSubtitleSession {
   private handleTranslationChunkResult(
     message: SubtitleTranslationChunkResultMessage
   ): void {
-    if (
-      !this.translationInFlight ||
-      message.requestId !== this.activeTranslationRequestId
-    ) {
+    if (!this.isActive(message.requestId)) {
       return;
     }
 
     this.applyTranslatedCueChunk(message.cues);
     this.handleTranslationProgress(message);
-    const shouldResumePlayback =
-      this.resumePlaybackAfterFirstSubtitleChunk &&
-      !this.resumedPlaybackForActiveRequest;
+    const shouldResumePlayback = this.playbackPending;
     this.writeDebugEvent("youtube.subtitle.chunk_result", {
       currentChunk: message.currentChunk,
       totalChunks: message.totalChunks,
@@ -898,10 +789,7 @@ export class YouTubeSubtitleSession {
       videoPausedBeforeResume: this.video?.paused ?? null
     });
 
-    if (shouldResumePlayback) {
-      this.resumedPlaybackForActiveRequest = true;
-      void this.video?.play().catch(() => undefined);
-    }
+    void this.resumeOnce(message.requestId);
   }
 
   private declineTranslation(): void {
@@ -914,7 +802,7 @@ export class YouTubeSubtitleSession {
     this.prompt.setState({ status: "hidden" });
   }
 
-  private bindVideo(video: HTMLVideoElement): void {
+  private bindVideo(video: HTMLVideoElement | null): void {
     if (this.video === video) {
       return;
     }
@@ -925,6 +813,7 @@ export class YouTubeSubtitleSession {
     }
 
     this.video = video;
+    if (!this.video) return;
     this.video.addEventListener("timeupdate", this.handleVideoTimeUpdate);
     this.video.addEventListener("seeked", this.handleVideoTimeUpdate);
   }
@@ -946,7 +835,14 @@ export class YouTubeSubtitleSession {
   }
 
   private syncNativeSubtitleButtonState(): void {
-    if (this.stopped || this.translationInFlight) {
+    if (!this.isCurrentVideo()) return;
+    if (this.translationInFlight) {
+      if (!this.isNativeSubtitleButtonOn()) {
+        this.overlay.clear();
+        this.prompt.setState({ status: "hidden" });
+      } else if (this.translatedCues) {
+        this.activate(this.translatedCues, { hidePrompt: false });
+      }
       return;
     }
 
@@ -993,99 +889,72 @@ export class YouTubeSubtitleSession {
     return this.nativeSubtitleButton?.getAttribute("aria-pressed") === "true";
   }
 
-  private stop(): void {
+  stop(notifyBackground = true): void {
+    this.reset(notifyBackground);
     this.stopped = true;
-    this.current = null;
-    this.pending = null;
-    this.translatedCues = null;
-    this.activeTranslationRequestId = null;
-    this.resumePlaybackAfterFirstSubtitleChunk = false;
-    this.resumedPlaybackForActiveRequest = false;
-    this.overlay.clear();
     this.prompt.destroy();
-    this.bindNativeSubtitleButton(null);
     chrome.runtime.onMessage.removeListener?.(this.handleRuntimeMessage);
-
-    if (this.video) {
-      this.video.removeEventListener("timeupdate", this.handleVideoTimeUpdate);
-      this.video.removeEventListener("seeked", this.handleVideoTimeUpdate);
-      this.video = null;
-    }
   }
 }
 
-export function startYouTubeSubtitleSession(): void {
-  if (startedSession || !isYouTubeHost()) {
-    return;
+export function startYouTubeSubtitleSession(): (() => void) | undefined {
+  if (!isYouTubeHost()) return undefined;
+
+  const session = new YouTubeSubtitleSession();
+  let refreshTimer: number | undefined;
+  const observer = new MutationObserver(scheduleRefresh);
+
+  function runSessionRefresh(): void {
+    refreshTimer = undefined;
+    void session.refresh().catch((error) => {
+      if (isExtensionContextInvalidated(error)) {
+        dispose();
+        return;
+      }
+      console.error("Hover Trans Port YouTube subtitle refresh failed.", error);
+    });
   }
 
-  startedSession = new YouTubeSubtitleSession();
-  const scheduleRefresh = () => {
-    if (!startedSession) {
-      return;
-    }
-
-    if (refreshTimer !== null) {
-      window.clearTimeout(refreshTimer);
-    }
-
-    refreshTimer = window.setTimeout(() => {
-      refreshTimer = null;
-      runSessionRefresh();
-    }, 120);
-  };
-
-  runSessionRefresh();
-  window.addEventListener("yt-navigate-finish", scheduleRefresh);
-
-  if (document.body) {
-    const observer = new MutationObserver(scheduleRefresh);
-    observer.observe(document.body, { childList: true, subtree: true });
-  }
-}
-
-function runSessionRefresh(): void {
-  void startedSession?.refresh().catch((error) => {
-    if (isExtensionContextInvalidated(error)) {
-      startedSession = null;
-      return;
-    }
-
-    console.error("Hover Trans Port YouTube subtitle refresh failed.", error);
-  });
-}
-
-function createRequestId(): string {
-  if ("randomUUID" in crypto) {
-    return crypto.randomUUID();
+  function scheduleRefresh(): void {
+    if (refreshTimer !== undefined) window.clearTimeout(refreshTimer);
+    refreshTimer = window.setTimeout(runSessionRefresh, 120);
   }
 
-  return `${Date.now()}-${Math.random()}`;
+  function stopObserving(): void {
+    observer.disconnect();
+    if (refreshTimer !== undefined) window.clearTimeout(refreshTimer);
+    refreshTimer = undefined;
+  }
+
+  function suspend(): void {
+    stopObserving();
+    session.reset();
+  }
+
+  function resume(): void {
+    if (document.body) observer.observe(document.body, { childList: true, subtree: true });
+    scheduleRefresh();
+  }
+
+  function dispose(): void {
+    stopObserving();
+    session.stop();
+    window.removeEventListener("yt-navigate-start", suspend);
+    window.removeEventListener("yt-navigate-finish", resume);
+    window.removeEventListener("pagehide", suspend);
+    window.removeEventListener("pageshow", resume);
+  }
+
+  window.addEventListener("yt-navigate-start", suspend);
+  window.addEventListener("yt-navigate-finish", resume);
+  window.addEventListener("pagehide", suspend);
+  window.addEventListener("pageshow", resume);
+  resume();
+  return dispose;
 }
 
 function formatDebugError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
-}
-
-function normalizeProvider(provider: string | undefined): ProviderSelection {
-  return provider && PROVIDER_SELECTIONS.has(provider as ProviderSelection)
-    ? (provider as ProviderSelection)
-    : DEFAULT_PROVIDER;
-}
-
-function isSameSubtitleSource(
-  left: CurrentSubtitleSource | null,
-  right: CurrentSubtitleSource
-): boolean {
-  return Boolean(
-    left &&
-      left.videoId === right.videoId &&
-      left.sourceTimelineHash === right.sourceTimelineHash &&
-      left.sourceTrackIdentity === right.sourceTrackIdentity &&
-      left.targetLang === right.targetLang &&
-      left.provider === right.provider &&
-      left.model === right.model
-  );
 }
 
 function isSamePendingSubtitleSource(
@@ -1108,41 +977,6 @@ function isSamePendingSubtitleSource(
 
 function createTrackCandidatesIdentity(tracks: YouTubeCaptionTrack[]): string {
   return tracks.map((track) => createSubtitleTrackIdentity(track)).join("\n");
-}
-
-function createTranscriptPanelTrack(
-  videoId: string,
-  fallbackTrack: YouTubeCaptionTrack | undefined
-): YouTubeCaptionTrack {
-  return {
-    id: `transcript-panel:${videoId}`,
-    languageCode: fallbackTrack?.languageCode ?? "unknown",
-    displayName: "YouTube transcript",
-    kind: fallbackTrack?.kind ?? "manual",
-    baseUrl: `youtubei:get_transcript:${videoId}`
-  };
-}
-
-function normalizeTargetLang(targetLang: string | undefined, fallback: string): string {
-  const trimmed = targetLang?.trim();
-
-  if (trimmed) {
-    return trimmed;
-  }
-
-  return fallback.trim() || DEFAULT_TARGET_LANG;
-}
-
-function getBrowserTargetLang(locales: Array<string | undefined>): string {
-  for (const locale of locales) {
-    const prefix = locale?.trim().toLowerCase().split(/[-_]/u)[0];
-
-    if (prefix && LOCALE_TARGET_LANG_BY_PREFIX[prefix]) {
-      return LOCALE_TARGET_LANG_BY_PREFIX[prefix];
-    }
-  }
-
-  return DEFAULT_TARGET_LANG;
 }
 
 function findActiveTranslatedCue(
@@ -1177,298 +1011,6 @@ function mergeTranslatedSubtitleCues(
 
     return left.endMs - right.endMs;
   });
-}
-
-function normalizeYouTubeSubtitleTimeoutMs(
-  timeoutMs: number | string | undefined
-): number {
-  return normalizeTimeoutMsWithFallback(
-    timeoutMs,
-    DEFAULT_YOUTUBE_SUBTITLE_TIMEOUT_MS
-  );
-}
-
-function normalizeTimeoutMsWithFallback(
-  timeoutMs: number | string | undefined,
-  fallbackMs: number
-): number {
-  const rawTimeoutMs =
-    typeof timeoutMs === "number" ? timeoutMs : timeoutMs?.trim();
-
-  if (rawTimeoutMs === undefined || rawTimeoutMs === "") {
-    return fallbackMs;
-  }
-
-  const parsed =
-    typeof rawTimeoutMs === "number" ? rawTimeoutMs : Number(rawTimeoutMs);
-
-  if (!Number.isFinite(parsed)) {
-    return fallbackMs;
-  }
-
-  return Math.min(
-    MAX_TIMEOUT_MS,
-    Math.max(MIN_TIMEOUT_MS, Math.round(parsed))
-  );
-}
-
-function normalizeCacheEnabled(cacheEnabled: boolean | undefined): boolean {
-  return typeof cacheEnabled === "boolean"
-    ? cacheEnabled
-    : DEFAULT_CACHE_ENABLED;
-}
-
-function normalizeDebugLogging(debugLogging: boolean | undefined): boolean {
-  return typeof debugLogging === "boolean"
-    ? debugLogging
-    : DEFAULT_DEBUG_LOGGING;
-}
-
-function getCurrentYouTubeVideoId(): string | null {
-  return new URL(location.href).searchParams.get("v");
-}
-
-function getNativeSubtitleButton(): HTMLButtonElement | null {
-  const button = document.querySelector(".ytp-subtitles-button");
-
-  return button instanceof HTMLButtonElement ? button : null;
-}
-
-function readActiveCaptionTrack(
-  video: HTMLVideoElement
-): ActiveCaptionTrack | null {
-  return (
-    readActiveCaptionTrackFromPlayer() ??
-    readActiveCaptionTrackFromTextTracks(video)
-  );
-}
-
-function readActiveCaptionTrackFromPlayer(): ActiveCaptionTrack | null {
-  const candidates = [
-    document.getElementById("movie_player"),
-    document.querySelector(".html5-video-player")
-  ];
-
-  for (const candidate of candidates) {
-    const getOption = (
-      candidate as
-        | (Element & { getOption?: (section: string, option: string) => unknown })
-        | null
-    )?.getOption;
-
-    if (typeof getOption !== "function") {
-      continue;
-    }
-
-    try {
-      const activeTrack = normalizeActiveCaptionTrack(
-        getOption.call(candidate, "captions", "track")
-      );
-
-      if (activeTrack) {
-        return activeTrack;
-      }
-    } catch {
-      // Fall back to textTracks below.
-    }
-  }
-
-  return null;
-}
-
-function readActiveCaptionTrackFromTextTracks(
-  video: HTMLVideoElement
-): ActiveCaptionTrack | null {
-  const textTracks = video.textTracks;
-
-  if (!textTracks) {
-    return null;
-  }
-
-  for (let index = 0; index < textTracks.length; index += 1) {
-    const track = textTracks[index];
-
-    if (track?.mode !== "showing") {
-      continue;
-    }
-
-    const languageCode = track.language.trim();
-
-    if (languageCode) {
-      return { languageCode };
-    }
-  }
-
-  return null;
-}
-
-function normalizeActiveCaptionTrack(track: unknown): ActiveCaptionTrack | null {
-  if (typeof track === "string") {
-    const languageCode = track.trim();
-    return languageCode ? { languageCode } : null;
-  }
-
-  if (!track || typeof track !== "object") {
-    return null;
-  }
-
-  const raw = track as {
-    languageCode?: unknown;
-    language_code?: unknown;
-    lang?: unknown;
-    vssId?: unknown;
-    kind?: unknown;
-  };
-  const vssId = readString(raw.vssId);
-  const languageCode =
-    readString(raw.languageCode) ||
-    readString(raw.language_code) ||
-    readString(raw.lang) ||
-    normalizeLanguageCodeFromVssId(vssId);
-
-  if (!languageCode) {
-    return null;
-  }
-
-  const kind =
-    raw.kind === "asr" || vssId.startsWith("a.")
-      ? "asr"
-      : raw.kind === "manual"
-        ? "manual"
-        : undefined;
-
-  return kind ? { languageCode, kind } : { languageCode };
-}
-
-function readString(value: unknown): string {
-  return typeof value === "string" ? value.trim() : "";
-}
-
-function normalizeLanguageCodeFromVssId(vssId: string): string {
-  return vssId.replace(/^a?\./u, "").trim();
-}
-
-function isYouTubeHost(): boolean {
-  return location.hostname === "www.youtube.com" || location.hostname === "youtube.com";
-}
-
-function readYouTubePlayerResponse(): unknown {
-  const playerResponse = readYouTubePlayerResponseFromPlayer();
-
-  if (playerResponse) {
-    return playerResponse;
-  }
-
-  const windowPlayerResponse = (
-    window as typeof window & { ytInitialPlayerResponse?: unknown }
-  ).ytInitialPlayerResponse;
-
-  if (windowPlayerResponse) {
-    return windowPlayerResponse;
-  }
-
-  return readYouTubePlayerResponseFromScripts();
-}
-
-function readYouTubePlayerResponseFromPlayer(): unknown {
-  const candidates = [
-    document.getElementById("movie_player"),
-    document.querySelector(".html5-video-player")
-  ];
-
-  for (const candidate of candidates) {
-    const getPlayerResponse = (
-      candidate as (Element & { getPlayerResponse?: () => unknown }) | null
-    )?.getPlayerResponse;
-
-    if (typeof getPlayerResponse !== "function") {
-      continue;
-    }
-
-    try {
-      const playerResponse = getPlayerResponse.call(candidate);
-
-      if (playerResponse && typeof playerResponse === "object") {
-        return playerResponse;
-      }
-    } catch {
-      // Fall back to other player response sources below.
-    }
-  }
-
-  return null;
-}
-
-function readYouTubePlayerResponseFromScripts(): unknown {
-  for (const script of Array.from(document.querySelectorAll("script"))) {
-    const text = script.textContent ?? "";
-    const markerIndex = text.indexOf("ytInitialPlayerResponse");
-
-    if (markerIndex < 0) {
-      continue;
-    }
-
-    const assignmentIndex = text.indexOf("=", markerIndex);
-    const objectStart =
-      assignmentIndex >= 0 ? text.indexOf("{", assignmentIndex) : -1;
-
-    if (objectStart < 0) {
-      continue;
-    }
-
-    const jsonText = extractJsonObjectAt(text, objectStart);
-
-    if (!jsonText) {
-      continue;
-    }
-
-    try {
-      const parsed = JSON.parse(jsonText);
-
-      if (parsed && typeof parsed === "object") {
-        return parsed;
-      }
-    } catch {
-      // Keep scanning other scripts: YouTube may include non-JSON assignments.
-    }
-  }
-
-  return null;
-}
-
-function extractJsonObjectAt(text: string, start: number): string | null {
-  let depth = 0;
-  let inString = false;
-  let escaped = false;
-
-  for (let index = start; index < text.length; index += 1) {
-    const char = text[index];
-
-    if (inString) {
-      if (escaped) {
-        escaped = false;
-      } else if (char === "\\") {
-        escaped = true;
-      } else if (char === "\"") {
-        inString = false;
-      }
-      continue;
-    }
-
-    if (char === "\"") {
-      inString = true;
-    } else if (char === "{") {
-      depth += 1;
-    } else if (char === "}") {
-      depth -= 1;
-
-      if (depth === 0) {
-        return text.slice(start, index + 1);
-      }
-    }
-  }
-
-  return null;
 }
 
 function isExtensionContextInvalidated(error: unknown): boolean {

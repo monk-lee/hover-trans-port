@@ -50,6 +50,36 @@ class FakeElement {
   className = "";
   hidden = false;
   lang = "";
+  style = {};
+  dataset = {};
+
+  remove() {
+    this.parentElement.childNodes = this.parentElement.childNodes.filter(child => child !== this);
+    this.parentElement = null;
+  }
+
+  matches(selector) {
+    return selector.split(",").some(item => {
+      const part = item.trim();
+      if (part === "[hidden]") return this.hidden;
+      return part.startsWith("[")
+        ? this.getAttribute(part.slice(1, -1)) !== null
+        : part === this.tagName.toLowerCase();
+    });
+  }
+
+  closest(selector) {
+    return this.matches(selector) ? this : this.parentElement?.closest(selector) ?? null;
+  }
+
+  querySelector(selector) {
+    return findElement(this, element => element !== this && element.matches(selector));
+  }
+
+  getBoundingClientRect() {
+    return { width: 200, height: 20, left: 0, top: 0 };
+  }
+
   styleDisplay = "block";
   styleOverflow = "visible";
   styleOverflowX = "visible";
@@ -153,7 +183,7 @@ class FakeDocument {
   }
 
   getElementById(id) {
-    return findElement(this.documentElement, (element) => element.getAttribute("id") === id);
+    return findElement(this.documentElement, (element) => element.getAttribute("id") === id || element.id === id);
   }
 
   querySelector(selector) {
@@ -384,7 +414,98 @@ try {
     "selection-to-sentence replacement should keep a single inline node per source"
   );
 
-  console.log("inline-renderer-check: inline insertion behavior is valid.");
+  // Exercise the built MV3 content script with real message and hotkey paths.
+  global.document = new FakeDocument();
+  global.Element = FakeElement;
+  global.Node = { TEXT_NODE: 3, ELEMENT_NODE: 1 };
+  global.NodeFilter = { SHOW_ELEMENT: 1 };
+  global.CSS = { escape: String };
+  global.location = window.location = { hostname: "example.org", href: "https://example.org" };
+  const listeners = new Map();
+  window.addEventListener = document.addEventListener = (key, fn) => listeners.set(key, fn);
+  window.removeEventListener = document.removeEventListener = (key, fn) => {
+    if (listeners.get(key) === fn) listeners.delete(key);
+  };
+  window.getSelection = () => null;
+  document.createTreeWalker = () => ({ nextNode: () => null });
+  document.querySelectorAll = () => inlineNodesUnder(document.body);
+  let options = { enabled: true, targetLang: "Korean" };
+  const requests = [];
+  let failOnce = false;
+  global.chrome = {
+    storage: {
+      local: { get: async () => ({ hoverTransPort: options }) },
+      onChanged: { addListener: fn => listeners.set("change", fn) }
+    },
+    runtime: {
+      onMessage: { addListener() {} },
+      async sendMessage(message) {
+        if (message.type !== "TRANSLATE_CURRENT_TARGET") return {};
+        requests.push(message.target.text);
+        const base = { type: "TRANSLATE_RESULT", requestId: message.requestId };
+        if (failOnce) {
+          failOnce = false;
+          return { ...base, ok: false, retryable: true, message: "temporary" };
+        }
+        return { ...base, ok: true, translatedText: options.targetLang };
+      }
+    }
+  };
+  await import("../dist/content/content-script.js");
+  const update = patch => {
+    options = { ...options, ...patch };
+    listeners.get("change")({ hoverTransPort: { newValue: options } }, "local");
+  };
+  const trigger = async () => {
+    const event = { target: document.body, code: "ControlLeft" };
+    listeners.get("keydown")?.({ ...event, ctrlKey: true });
+    listeners.get("keyup")?.(event);
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  const block = document.createElement("p");
+  block.textContent = "Visible";
+  document.body.appendChild(block);
+  for (const tag of ["span", "div", "style", "script", "textarea", "select", "label"]) {
+    const child = document.createElement(tag);
+    child.hidden = tag === "span";
+    if (tag === "div") child.styleDisplay = "none";
+    if (tag === "label") child.isContentEditable = true;
+    child.textContent = "excluded";
+    block.appendChild(child);
+  }
+  listeners.get("mouseover")({ target: block });
+  await trigger();
+  assert(requests[0] === "Visible", "hidden and editable text must not enter the request");
+  update({ targetLang: "Japanese" });
+  await trigger();
+  assert(requests.length === 2 && inlineNodesUnder(block)[0]?.textContent === "Japanese",
+    "language changes should invalidate an inline translation");
+  update({ enabled: false });
+  await trigger();
+  assert(requests.length === 2 && !listeners.has("keydown") && !inlineNodesUnder(block).length,
+    "disable should remove results and release hotkeys");
+  update({ enabled: true });
+  const selected = document.createElement("p");
+  selected.textContent = "Selected";
+  document.body.appendChild(selected);
+  window.getSelection = () => ({
+    rangeCount: 1, isCollapsed: false, toString: () => selected.textContent,
+    getRangeAt: () => ({ startContainer: selected, endContainer: selected,
+      commonAncestorContainer: selected, getBoundingClientRect: () => selected.getBoundingClientRect() })
+  });
+  const bubble = () => document.getElementById("hover-trans-port-bubble")?.textContent;
+  failOnce = true;
+  await trigger();
+  assert(bubble() === "temporary", "first error should be visible");
+  await trigger();
+  assert(requests.length === 4 && bubble() === "Japanese", "failed selections should retry immediately");
+  await trigger();
+  await trigger();
+  assert(requests.length === 4 && bubble() === "Japanese", "successful selections should toggle");
+  update({ targetLang: "English" });
+  await trigger();
+  assert(requests.length === 5 && bubble() === "English", "invalidate cached bubbles on language change");
+  console.log("inline-renderer-check: inline, selection, privacy and option changes passed.");
 } finally {
   rmSync(tempDir, { recursive: true, force: true });
 }

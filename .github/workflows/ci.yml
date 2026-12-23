@@ -58,6 +58,9 @@ jobs:
       - name: Verify
         run: pnpm verify
 
+      - name: Verify development builds and content script rebuilds
+        run: pnpm dev:check
+
       - name: Build macOS ARM64 installer assets
         run: pnpm macos:script-installer:build
 

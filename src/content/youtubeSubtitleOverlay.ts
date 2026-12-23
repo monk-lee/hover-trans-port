@@ -121,7 +121,8 @@ export class YouTubeSubtitleOverlay {
     const cue = this.cues.find((candidate) => {
       return currentMs >= candidate.startMs && currentMs < candidate.endMs;
     });
-    this.segment.textContent = cue?.translatedText ?? "";
+    const text = cue?.translatedText ?? "";
+    if (this.segment.textContent !== text) this.segment.textContent = text;
     this.node.hidden = !cue;
     this.node.setAttribute("aria-hidden", cue ? "false" : "true");
     this.setNativeCaptionHidden(Boolean(cue));

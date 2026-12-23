@@ -1,19 +1,10 @@
 import {
-  NATIVE_HOST_NAME,
   type NativeCacheClearResponse,
   type NativeDebugLogFields,
-  type NativeDebugLogClearResponse,
-  type NativeDebugLogContentResponse,
-  type NativeDebugLogInfoResponse,
-  type NativeDebugLogWriteResponse,
   type NativeHostInfoResponse,
-  type NativeHostUpdateErrorCode,
-  type NativeHostUpdateResponse,
-  type NativeHostUpdateStatusResponse,
   type NativeProviderModelsResponse,
   type NativeProviderStatusRequest,
   type NativeProviderStatusResponse,
-  type NativePongResponse,
   type NativeRequest,
   type NativeResponse,
   type NativeSubtitleCacheWriteResponse,
@@ -22,8 +13,6 @@ import {
   type NativeTranslateResultResponse
 } from "../shared/nativeProtocol";
 import type {
-  NativeHostUpdateApplyResponse,
-  NativeHostUpdateStoredStatus,
   SubtitleTrackTranslationRequest,
   SubtitleTranslationCacheRequest,
   SubtitleTranslationCacheResponse,
@@ -31,7 +20,7 @@ import type {
   TranslationTarget
 } from "../shared/messages";
 import { evaluateNativeHostCompatibility } from "../shared/nativeHostCompatibility";
-import { createNativeHostUpdateMetadata } from "../shared/nativeHostUpdate";
+import { sendNativeHostMessage, sendStatusCheckMessageWithRetry } from "./nativeTransport";
 import type {
   ProviderId,
   ProviderModelCatalog,
@@ -47,9 +36,10 @@ import {
   DEFAULT_CACHE_ENABLED,
   DEFAULT_DEBUG_LOGGING,
   DEFAULT_TIMEOUT_MS,
-  getBrowserTargetLang,
+  getBrowserDefaultTargetLang,
   createTranslationModelResolver,
   normalizeCacheEnabled,
+  normalizeEnabled,
   normalizeDebugLogging,
   normalizeProvider,
   normalizeTargetLang,
@@ -71,21 +61,28 @@ import {
   planSubtitleChunks
 } from "../shared/youtubeSubtitles";
 
-const NATIVE_HOST_TIMEOUT_MS = 5000;
-const NATIVE_HOST_UPDATE_STATUS_TIMEOUT_MS = 15000;
-const NATIVE_HOST_UPDATE_TIMEOUT_MS = 130000;
 const NATIVE_TRANSLATION_OVERHEAD_MS = 5000;
 const SUBTITLE_CHUNK_MAX_ATTEMPTS = 1;
 const SUBTITLE_NATIVE_RESPONSE_TIMEOUT_MULTIPLIER = 2;
 const SUBTITLE_NATIVE_RESPONSE_TIMEOUT_OVERHEAD_MS = 10_000;
 const SUBTITLE_CACHE_WRITE_TIMEOUT_MS = 3000;
-const STATUS_CHECK_MAX_ATTEMPTS = 3;
-const STATUS_CHECK_INITIAL_RETRY_DELAY_MS = 300;
-const STATUS_CHECK_BACKOFF_FACTOR = 3;
 const translationInflightRequests =
   new TranslationInflightRegistry<NativeTranslationStatus>();
 
+const canceled = {
+  ok: false,
+  error: "TRANSLATION_CANCELED",
+  message: "번역 요청이 취소되었습니다.",
+  retryable: false
+} as const;
+
+async function translationAllowed(): Promise<boolean> {
+  const stored = (await chrome.storage.local.get("hoverTransPort")) as StoredOptions;
+  return normalizeEnabled(stored.hoverTransPort?.enabled);
+}
+
 type ExtensionTranslationError =
+  | "TRANSLATION_CANCELED"
   | "NO_TRANSLATION_TARGET"
   | "NATIVE_HOST_UNAVAILABLE"
   | "NATIVE_HOST_UPDATE_REQUIRED"
@@ -182,59 +179,6 @@ type SubtitleTranslationFailure = Extract<
   { ok: false }
 >;
 
-type DebugLogError =
-  | "NATIVE_HOST_UNAVAILABLE"
-  | "DEBUG_LOG_ERROR"
-  | "UNKNOWN_ERROR";
-
-export type DebugLogInfoStatus =
-  | {
-      ok: true;
-      logPath: string;
-      exists: boolean;
-      sizeBytes: number;
-    }
-  | {
-      ok: false;
-      error: DebugLogError;
-      message: string;
-      retryable: boolean;
-    };
-
-export type DebugLogClearStatus = DebugLogInfoStatus;
-
-export type DebugLogContentStatus =
-  | {
-      ok: true;
-      logPath: string;
-      exists: boolean;
-      sizeBytes: number;
-      content: string;
-      truncated: boolean;
-    }
-  | {
-      ok: false;
-      error: DebugLogError;
-      message: string;
-      retryable: boolean;
-    };
-
-export type DebugLogWriteStatus =
-  | {
-      ok: true;
-      written: boolean;
-    }
-  | {
-      ok: false;
-      error: DebugLogError;
-      message: string;
-      retryable: boolean;
-    };
-
-type NativeHostUpdateApplyStatus =
-  | Omit<Extract<NativeHostUpdateApplyResponse, { ok: true }>, "type" | "requestId">
-  | Omit<Extract<NativeHostUpdateApplyResponse, { ok: false }>, "type" | "requestId">;
-
 function createUnavailableStatus(message: string): NativeHostStatus {
   return {
     ok: false,
@@ -261,10 +205,6 @@ function createTranslationUnavailable(message: string): NativeTranslationStatus 
     message: toUserFacingTranslationMessage("NATIVE_HOST_UNAVAILABLE", message),
     retryable: true
   };
-}
-
-function isNativePong(response: NativeResponse): response is NativePongResponse {
-  return response.type === "PONG" && response.ok === true;
 }
 
 function isHostInfo(
@@ -313,42 +253,6 @@ function isCacheClearResult(
   response: NativeResponse
 ): response is NativeCacheClearResponse {
   return response.type === "CACHE_CLEAR_RESULT";
-}
-
-function isDebugLogInfoResult(
-  response: NativeResponse
-): response is NativeDebugLogInfoResponse {
-  return response.type === "DEBUG_LOG_INFO_RESULT";
-}
-
-function isDebugLogClearResult(
-  response: NativeResponse
-): response is NativeDebugLogClearResponse {
-  return response.type === "DEBUG_LOG_CLEAR_RESULT";
-}
-
-function isDebugLogContentResult(
-  response: NativeResponse
-): response is NativeDebugLogContentResponse {
-  return response.type === "DEBUG_LOG_CONTENT_RESULT";
-}
-
-function isDebugLogWriteResult(
-  response: NativeResponse
-): response is NativeDebugLogWriteResponse {
-  return response.type === "DEBUG_LOG_WRITE_RESULT";
-}
-
-function isNativeHostUpdateStatusResult(
-  response: NativeResponse
-): response is NativeHostUpdateStatusResponse {
-  return response.type === "NATIVE_HOST_UPDATE_STATUS_RESULT";
-}
-
-function isNativeHostUpdateResult(
-  response: NativeResponse
-): response is NativeHostUpdateResponse {
-  return response.type === "NATIVE_HOST_UPDATE_RESULT";
 }
 
 function isUnsupportedHostInfoError(response: NativeResponse): boolean {
@@ -442,64 +346,6 @@ function toExtensionSubtitleTranslationError(
   }
 }
 
-function toExtensionDebugLogError(error: string): DebugLogError {
-  return error === "DEBUG_LOG_ERROR" ? "DEBUG_LOG_ERROR" : "UNKNOWN_ERROR";
-}
-
-function toNativeHostUpdateStoredError(
-  error: string
-): Extract<NativeHostUpdateStoredStatus, { ok: false }>["error"] {
-  switch (error) {
-    case "UPDATE_UNSUPPORTED_PLATFORM":
-    case "UPDATE_CHECK_FAILED":
-    case "UPDATE_NOT_AVAILABLE":
-    case "UPDATE_DOWNLOAD_FAILED":
-    case "UPDATE_CHECKSUM_FAILED":
-    case "UPDATE_INSTALL_FAILED":
-    case "UPDATE_RECONNECT_FAILED":
-    case "INVALID_MESSAGE":
-      return error;
-    case "UNSUPPORTED_MESSAGE":
-      return "NATIVE_HOST_UPDATE_REQUIRED";
-    default:
-      return "UNKNOWN_ERROR";
-  }
-}
-
-function toNativeHostUpdateApplyError(
-  error: string
-): Extract<NativeHostUpdateApplyResponse, { ok: false }>["error"] {
-  switch (error) {
-    case "UPDATE_UNSUPPORTED_PLATFORM":
-    case "UPDATE_CHECK_FAILED":
-    case "UPDATE_NOT_AVAILABLE":
-    case "UPDATE_DOWNLOAD_FAILED":
-    case "UPDATE_CHECKSUM_FAILED":
-    case "UPDATE_INSTALL_FAILED":
-    case "UPDATE_RECONNECT_FAILED":
-    case "INVALID_MESSAGE":
-      return error;
-    case "UNSUPPORTED_MESSAGE":
-      return "NATIVE_HOST_UPDATE_REQUIRED";
-    default:
-      return "UNKNOWN_ERROR";
-  }
-}
-
-function isNativeHostUpdateErrorCode(
-  error: string
-): error is NativeHostUpdateErrorCode {
-  return (
-    error === "UPDATE_UNSUPPORTED_PLATFORM" ||
-    error === "UPDATE_CHECK_FAILED" ||
-    error === "UPDATE_NOT_AVAILABLE" ||
-    error === "UPDATE_DOWNLOAD_FAILED" ||
-    error === "UPDATE_CHECKSUM_FAILED" ||
-    error === "UPDATE_INSTALL_FAILED" ||
-    error === "UPDATE_RECONNECT_FAILED"
-  );
-}
-
 function nativeHostStatusFromHostInfo(
   response: NativeHostInfoResponse
 ): NativeHostStatus {
@@ -587,39 +433,6 @@ function createSubtitleTranslationBlockedByNativeHost(
   };
 }
 
-function sendNativeHostMessage(
-  request: NativeRequest,
-  timeoutMs = NATIVE_HOST_TIMEOUT_MS
-): Promise<NativeResponse | undefined> {
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    const timeout = setTimeout(() => {
-      settled = true;
-      resolve(undefined);
-    }, timeoutMs);
-
-    chrome.runtime.sendNativeMessage(NATIVE_HOST_NAME, request, (response) => {
-      if (settled) {
-        return;
-      }
-
-      settled = true;
-      clearTimeout(timeout);
-
-      if (chrome.runtime.lastError) {
-        reject(
-          new Error(
-            chrome.runtime.lastError.message ?? "Native host unavailable."
-          )
-        );
-        return;
-      }
-
-      resolve(response as NativeResponse | undefined);
-    });
-  });
-}
-
 function createDebugRequestId(requestId: string, event: string): string {
   return `${requestId}:${event}:${Date.now()}`;
 }
@@ -675,69 +488,6 @@ function createTranslationTimeline(
       );
     }
   };
-}
-
-function wait(ms: number): Promise<void> {
-  return new Promise((resolve) => {
-    setTimeout(resolve, ms);
-  });
-}
-
-function getBrowserLocaleCandidates(): Array<string | undefined> {
-  const chromeLanguage =
-    typeof chrome !== "undefined" && chrome.i18n?.getUILanguage
-      ? chrome.i18n.getUILanguage()
-      : undefined;
-  const navigatorLanguage =
-    typeof navigator !== "undefined" ? navigator.language : undefined;
-
-  return [chromeLanguage, navigatorLanguage];
-}
-
-function isRetryableStatusCheckFailure(error: unknown): boolean {
-  if (!(error instanceof Error)) {
-    return false;
-  }
-
-  const message = error.message.toLowerCase();
-
-  return (
-    message.includes("native host") ||
-    message.includes("native messaging") ||
-    message.includes("specified native messaging host") ||
-    message.includes("host not found") ||
-    message.includes("not found") ||
-    message.includes("not reachable")
-  );
-}
-
-async function sendStatusCheckMessageWithRetry(
-  request: NativeRequest,
-  timeoutMs = NATIVE_HOST_TIMEOUT_MS
-): Promise<NativeResponse | undefined> {
-  let retryDelayMs = STATUS_CHECK_INITIAL_RETRY_DELAY_MS;
-
-  for (let attempt = 1; attempt <= STATUS_CHECK_MAX_ATTEMPTS; attempt += 1) {
-    try {
-      const response = await sendNativeHostMessage(request, timeoutMs);
-
-      if (response || attempt === STATUS_CHECK_MAX_ATTEMPTS) {
-        return response;
-      }
-    } catch (error) {
-      if (
-        attempt === STATUS_CHECK_MAX_ATTEMPTS ||
-        !isRetryableStatusCheckFailure(error)
-      ) {
-        throw error;
-      }
-    }
-
-    await wait(retryDelayMs);
-    retryDelayMs *= STATUS_CHECK_BACKOFF_FACTOR;
-  }
-
-  return undefined;
 }
 
 export async function checkNativeHost(
@@ -824,282 +574,6 @@ export async function checkProviderStatus(
       error instanceof Error ? error.message : "Native host unavailable.";
 
     return createProviderStatusUnavailable(message);
-  }
-}
-
-export async function checkNativeHostUpdateStatus(
-  requestId: string,
-  previousStatus?: NativeHostUpdateStoredStatus
-): Promise<NativeHostUpdateStoredStatus> {
-  const checkedAt = Date.now();
-  const request: NativeRequest = {
-    type: "NATIVE_HOST_UPDATE_STATUS",
-    requestId
-  };
-
-  try {
-    const response = await sendStatusCheckMessageWithRetry(
-      request,
-      NATIVE_HOST_UPDATE_STATUS_TIMEOUT_MS
-    );
-
-    if (
-      response &&
-      isNativeHostUpdateStatusResult(response) &&
-      response.requestId === requestId &&
-      response.ok
-    ) {
-      return {
-        ...createNativeHostUpdateMetadata({ checkedAt, previousStatus }),
-        ok: true,
-        installedVersion: response.installedVersion,
-        latestVersion: response.latestVersion,
-        latestTag: response.latestTag,
-        updateAvailable: response.updateAvailable,
-        releaseUrl: response.releaseUrl
-      };
-    }
-
-    if (
-      response &&
-      isNativeHostUpdateStatusResult(response) &&
-      response.requestId === requestId &&
-      !response.ok
-    ) {
-      if (response.error === "UNSUPPORTED_MESSAGE") {
-        return {
-          ...createNativeHostUpdateMetadata({
-            checkedAt,
-            previousStatus,
-            error: "NATIVE_HOST_UPDATE_REQUIRED"
-          }),
-          ok: false,
-          error: "NATIVE_HOST_UPDATE_REQUIRED",
-          message:
-            "One manual native host update is required before in-app updates are available.",
-          retryable: false,
-          manualUpdateRequired: true
-        };
-      }
-
-      if (response.error === "INVALID_MESSAGE") {
-        return {
-          ...createNativeHostUpdateMetadata({
-            checkedAt,
-            previousStatus,
-            error: "INVALID_MESSAGE"
-          }),
-          ok: false,
-          error: "INVALID_MESSAGE",
-          message: response.message || "Native host update status request was invalid.",
-          retryable: false
-        };
-      }
-
-      const error = toNativeHostUpdateStoredError(response.error);
-      return {
-        ...createNativeHostUpdateMetadata({ checkedAt, previousStatus, error }),
-        ok: false,
-        error,
-        message: response.message,
-        retryable: response.retryable
-      };
-    }
-
-    if (
-      response?.type === "ERROR" &&
-      response.requestId === requestId &&
-      response.error === "UNSUPPORTED_MESSAGE"
-    ) {
-      return {
-        ...createNativeHostUpdateMetadata({
-          checkedAt,
-          previousStatus,
-          error: "NATIVE_HOST_UPDATE_REQUIRED"
-        }),
-        ok: false,
-        error: "NATIVE_HOST_UPDATE_REQUIRED",
-        message:
-          "One manual native host update is required before in-app updates are available.",
-        retryable: false,
-        manualUpdateRequired: true
-      };
-    }
-
-    if (
-      response?.type === "ERROR" &&
-      response.requestId === requestId &&
-      response.error === "INVALID_MESSAGE"
-    ) {
-      return {
-        ...createNativeHostUpdateMetadata({
-          checkedAt,
-          previousStatus,
-          error: "INVALID_MESSAGE"
-        }),
-        ok: false,
-        error: "INVALID_MESSAGE",
-        message: response.message || "Native host update status request was invalid.",
-        retryable: false
-      };
-    }
-
-    if (!response) {
-      return {
-        ...createNativeHostUpdateMetadata({
-          checkedAt,
-          previousStatus,
-          error: "NATIVE_HOST_UNAVAILABLE"
-        }),
-        ok: false,
-        error: "NATIVE_HOST_UNAVAILABLE",
-        message: "Native host did not respond.",
-        retryable: true
-      };
-    }
-
-    return {
-      ...createNativeHostUpdateMetadata({
-        checkedAt,
-        previousStatus,
-        error: "UNKNOWN_ERROR"
-      }),
-      ok: false,
-      error: "UNKNOWN_ERROR",
-      message: "Native host returned an invalid update status response.",
-      retryable: true
-    };
-  } catch (error) {
-    return {
-      ...createNativeHostUpdateMetadata({
-        checkedAt,
-        previousStatus,
-        error: "NATIVE_HOST_UNAVAILABLE"
-      }),
-      ok: false,
-      error: "NATIVE_HOST_UNAVAILABLE",
-      message: error instanceof Error ? error.message : "Native host unavailable.",
-      retryable: true
-    };
-  }
-}
-
-export async function updateNativeHost(
-  requestId: string,
-  targetTag: string,
-  targetVersion: string
-): Promise<NativeHostUpdateApplyStatus> {
-  const request: NativeRequest = {
-    type: "NATIVE_HOST_UPDATE",
-    requestId,
-    targetTag,
-    targetVersion
-  };
-
-  try {
-    const response = await sendNativeHostMessage(
-      request,
-      NATIVE_HOST_UPDATE_TIMEOUT_MS
-    );
-
-    if (
-      response &&
-      isNativeHostUpdateResult(response) &&
-      response.requestId === requestId &&
-      response.ok
-    ) {
-      return {
-        ok: true,
-        previousVersion: response.previousVersion,
-        installedVersion: response.installedVersion,
-        installedPath: response.installedPath
-      };
-    }
-
-    if (
-      response &&
-      isNativeHostUpdateResult(response) &&
-      response.requestId === requestId &&
-      !response.ok
-    ) {
-      if (response.error === "UNSUPPORTED_MESSAGE") {
-        return {
-          ok: false,
-          error: "NATIVE_HOST_UPDATE_REQUIRED",
-          message:
-            "One manual native host update is required before in-app updates are available.",
-          retryable: false
-        };
-      }
-
-      if (response.error === "INVALID_MESSAGE") {
-        return {
-          ok: false,
-          error: "INVALID_MESSAGE",
-          message: response.message || "Native host update request was invalid.",
-          retryable: false
-        };
-      }
-
-      return {
-        ok: false,
-        error: isNativeHostUpdateErrorCode(response.error)
-          ? response.error
-          : toNativeHostUpdateApplyError(response.error),
-        message: response.message,
-        retryable: response.retryable
-      };
-    }
-
-    if (
-      response?.type === "ERROR" &&
-      response.requestId === requestId &&
-      response.error === "UNSUPPORTED_MESSAGE"
-    ) {
-      return {
-        ok: false,
-        error: "NATIVE_HOST_UPDATE_REQUIRED",
-        message:
-          "One manual native host update is required before in-app updates are available.",
-        retryable: false
-      };
-    }
-
-    if (
-      response?.type === "ERROR" &&
-      response.requestId === requestId &&
-      response.error === "INVALID_MESSAGE"
-    ) {
-      return {
-        ok: false,
-        error: "INVALID_MESSAGE",
-        message: response.message || "Native host update request was invalid.",
-        retryable: false
-      };
-    }
-
-    if (!response) {
-      return {
-        ok: false,
-        error: "NATIVE_HOST_UNAVAILABLE",
-        message: "Native host did not respond.",
-        retryable: true
-      };
-    }
-
-    return {
-      ok: false,
-      error: "UNKNOWN_ERROR",
-      message: "Native host returned an invalid update response.",
-      retryable: true
-    };
-  } catch (error) {
-    return {
-      ok: false,
-      error: "NATIVE_HOST_UNAVAILABLE",
-      message: error instanceof Error ? error.message : "Native host unavailable.",
-      retryable: true
-    };
   }
 }
 
@@ -1201,6 +675,7 @@ export async function translateWithNativeHost(
   const options = (await chrome.storage.local.get(
     "hoverTransPort"
   )) as StoredOptions;
+  if (!normalizeEnabled(options.hoverTransPort?.enabled)) return canceled;
   const selectedProvider = normalizeProvider(options.hoverTransPort?.provider);
   const selectedModel = await resolveTranslationModel(
     options.hoverTransPort,
@@ -1208,7 +683,7 @@ export async function translateWithNativeHost(
   );
   const selectedTargetLang = normalizeTargetLang(
     options.hoverTransPort?.targetLang,
-    getBrowserTargetLang(getBrowserLocaleCandidates())
+    getBrowserDefaultTargetLang()
   );
   const timeoutMs = normalizeTimeoutMs(options.hoverTransPort?.timeoutMs);
   const cacheEnabled = normalizeCacheEnabled(
@@ -1284,6 +759,7 @@ export async function translateWithNativeHost(
         return blocked;
       }
 
+      if (!(await translationAllowed())) return canceled;
       const request: NativeRequest = {
         type: "TRANSLATE",
         requestId,
@@ -1574,6 +1050,9 @@ export async function getSubtitleTranslationCache(
   requestId: string,
   input: SubtitleCacheInput
 ): Promise<SubtitleCacheStatus> {
+  const stored = (await chrome.storage.local.get("hoverTransPort")) as StoredOptions;
+  if (!normalizeEnabled(stored.hoverTransPort?.enabled) ||
+      !normalizeCacheEnabled(stored.hoverTransPort?.cacheEnabled)) return canceled;
   const nativeHostStatus = await checkNativeHost(`${requestId}:host-info`);
 
   if (!nativeHostStatus.ok) {
@@ -1742,7 +1221,8 @@ export async function translateSubtitleTrack(
   requestId: string,
   input: SubtitleTranslationInput,
   onProgress?: (progress: SubtitleTranslationProgress) => void,
-  onChunkResult?: (result: SubtitleTranslationChunkResult) => void
+  onChunkResult?: (result: SubtitleTranslationChunkResult) => void,
+  signal?: AbortSignal
 ): Promise<SubtitleTranslationStatus> {
   if (input.cues.length === 0) {
     return {
@@ -1756,6 +1236,7 @@ export async function translateSubtitleTrack(
   const options = (await chrome.storage.local.get(
     "hoverTransPort"
   )) as StoredOptions;
+  if (!normalizeEnabled(options.hoverTransPort?.enabled) || signal?.aborted) return canceled;
   const selectedProvider = normalizeProvider(
     input.provider ?? options.hoverTransPort?.provider
   );
@@ -1763,19 +1244,16 @@ export async function translateSubtitleTrack(
     input.model?.trim() || await resolveTranslationModel(options.hoverTransPort, selectedProvider);
   const selectedTargetLang = normalizeTargetLang(
     input.targetLang,
-    getBrowserTargetLang(getBrowserLocaleCandidates())
+    getBrowserDefaultTargetLang()
   );
   const timeoutMsValue = normalizeYouTubeSubtitleTimeoutMs(
     input.timeoutMs ?? options.hoverTransPort?.youtubeSubtitleTimeoutMs
   );
   const cacheEnabledValue =
-    typeof input.cacheEnabled === "boolean"
-      ? input.cacheEnabled
-      : normalizeCacheEnabled(options.hoverTransPort?.cacheEnabled);
+    input.cacheEnabled !== false && normalizeCacheEnabled(options.hoverTransPort?.cacheEnabled);
   const debugLoggingValue =
-    typeof input.debugLogging === "boolean"
-      ? input.debugLogging
-      : normalizeDebugLogging(options.hoverTransPort?.debugLogging);
+    input.debugLogging !== false && normalizeDebugLogging(options.hoverTransPort?.debugLogging);
+  if (signal?.aborted) return canceled;
   const nativeHostStatus = await checkNativeHost(`${requestId}:host-info`);
 
   if (!nativeHostStatus.ok) {
@@ -1795,6 +1273,7 @@ export async function translateSubtitleTrack(
     let allChunksCached = true;
 
     for (let index = 0; index < chunks.length; index += 1) {
+      if (signal?.aborted) return canceled;
       const chunk = chunks[index];
       const currentChunk = index + 1;
       const totalChunks = chunks.length;
@@ -1830,6 +1309,7 @@ export async function translateSubtitleTrack(
           request,
           getSubtitleNativeResponseTimeoutMs(timeoutMsValue)
         );
+        if (signal?.aborted) return canceled;
 
         if (
           response &&
@@ -2018,283 +1498,6 @@ export async function clearTranslationCache(
       ok: false,
       error: "UNKNOWN_ERROR",
       message: "Native host returned an invalid cache clear response.",
-      retryable: true
-    };
-  } catch (error) {
-    return {
-      ok: false,
-      error: "NATIVE_HOST_UNAVAILABLE",
-      message: error instanceof Error ? error.message : "Native host unavailable.",
-      retryable: true
-    };
-  }
-}
-
-export async function getDebugLogInfo(
-  requestId: string
-): Promise<DebugLogInfoStatus> {
-  const request: NativeRequest = {
-    type: "GET_DEBUG_LOG_INFO",
-    requestId
-  };
-
-  try {
-    const response = await sendNativeHostMessage(request);
-
-    if (
-      response &&
-      isDebugLogInfoResult(response) &&
-      response.requestId === requestId &&
-      response.ok
-    ) {
-      return {
-        ok: true,
-        logPath: response.logPath,
-        exists: response.exists,
-        sizeBytes: response.sizeBytes
-      };
-    }
-
-    if (
-      response &&
-      isDebugLogInfoResult(response) &&
-      response.requestId === requestId &&
-      !response.ok
-    ) {
-      return {
-        ok: false,
-        error: toExtensionDebugLogError(response.error),
-        message: response.message,
-        retryable: response.retryable
-      };
-    }
-
-    if (!response) {
-      return {
-        ok: false,
-        error: "NATIVE_HOST_UNAVAILABLE",
-        message: "Native host did not respond.",
-        retryable: true
-      };
-    }
-
-    return {
-      ok: false,
-      error: "UNKNOWN_ERROR",
-      message: "Native host returned an invalid debug log info response.",
-      retryable: true
-    };
-  } catch (error) {
-    return {
-      ok: false,
-      error: "NATIVE_HOST_UNAVAILABLE",
-      message: error instanceof Error ? error.message : "Native host unavailable.",
-      retryable: true
-    };
-  }
-}
-
-export async function clearDebugLog(
-  requestId: string
-): Promise<DebugLogClearStatus> {
-  const request: NativeRequest = {
-    type: "CLEAR_DEBUG_LOG",
-    requestId
-  };
-
-  try {
-    const response = await sendNativeHostMessage(request);
-
-    if (
-      response &&
-      isDebugLogClearResult(response) &&
-      response.requestId === requestId &&
-      response.ok
-    ) {
-      return {
-        ok: true,
-        logPath: response.logPath,
-        exists: response.exists,
-        sizeBytes: response.sizeBytes
-      };
-    }
-
-    if (
-      response &&
-      isDebugLogClearResult(response) &&
-      response.requestId === requestId &&
-      !response.ok
-    ) {
-      return {
-        ok: false,
-        error: toExtensionDebugLogError(response.error),
-        message: response.message,
-        retryable: response.retryable
-      };
-    }
-
-    if (!response) {
-      return {
-        ok: false,
-        error: "NATIVE_HOST_UNAVAILABLE",
-        message: "Native host did not respond.",
-        retryable: true
-      };
-    }
-
-    return {
-      ok: false,
-      error: "UNKNOWN_ERROR",
-      message: "Native host returned an invalid debug log clear response.",
-      retryable: true
-    };
-  } catch (error) {
-    return {
-      ok: false,
-      error: "NATIVE_HOST_UNAVAILABLE",
-      message: error instanceof Error ? error.message : "Native host unavailable.",
-      retryable: true
-    };
-  }
-}
-
-export async function getDebugLogContent(
-  requestId: string,
-  { maxBytes, maxLines }: { maxBytes?: number; maxLines?: number } = {}
-): Promise<DebugLogContentStatus> {
-  const request: NativeRequest = {
-    type: "GET_DEBUG_LOG_CONTENT",
-    requestId,
-    maxBytes,
-    maxLines
-  };
-
-  try {
-    const response = await sendNativeHostMessage(request);
-
-    if (
-      response &&
-      isDebugLogContentResult(response) &&
-      response.requestId === requestId &&
-      response.ok
-    ) {
-      return {
-        ok: true,
-        logPath: response.logPath,
-        exists: response.exists,
-        sizeBytes: response.sizeBytes,
-        content: response.content,
-        truncated: response.truncated
-      };
-    }
-
-    if (
-      response &&
-      isDebugLogContentResult(response) &&
-      response.requestId === requestId &&
-      !response.ok
-    ) {
-      return {
-        ok: false,
-        error: toExtensionDebugLogError(response.error),
-        message: response.message,
-        retryable: response.retryable
-      };
-    }
-
-    if (!response) {
-      return {
-        ok: false,
-        error: "NATIVE_HOST_UNAVAILABLE",
-        message: "Native host did not respond.",
-        retryable: true
-      };
-    }
-
-    return {
-      ok: false,
-      error: "UNKNOWN_ERROR",
-      message: "Native host returned an invalid debug log content response.",
-      retryable: true
-    };
-  } catch (error) {
-    return {
-      ok: false,
-      error: "NATIVE_HOST_UNAVAILABLE",
-      message: error instanceof Error ? error.message : "Native host unavailable.",
-      retryable: true
-    };
-  }
-}
-
-export async function writeDebugLogEvent(
-  requestId: string,
-  event: string,
-  fields: Record<string, string | number | boolean | null | undefined> = {}
-): Promise<DebugLogWriteStatus> {
-  const options = (await chrome.storage.local.get(
-    "hoverTransPort"
-  )) as StoredOptions;
-  const debugLogging = normalizeDebugLogging(
-    options.hoverTransPort?.debugLogging
-  );
-
-  if (!debugLogging) {
-    return {
-      ok: true,
-      written: false
-    };
-  }
-
-  const request: NativeRequest = {
-    type: "WRITE_DEBUG_LOG",
-    requestId,
-    event,
-    fields
-  };
-
-  try {
-    const response = await sendNativeHostMessage(request);
-
-    if (
-      response &&
-      isDebugLogWriteResult(response) &&
-      response.requestId === requestId &&
-      response.ok
-    ) {
-      return {
-        ok: true,
-        written: response.written
-      };
-    }
-
-    if (
-      response &&
-      isDebugLogWriteResult(response) &&
-      response.requestId === requestId &&
-      !response.ok
-    ) {
-      return {
-        ok: false,
-        error: toExtensionDebugLogError(response.error),
-        message: response.message,
-        retryable: response.retryable
-      };
-    }
-
-    if (!response) {
-      return {
-        ok: false,
-        error: "NATIVE_HOST_UNAVAILABLE",
-        message: "Native host did not respond.",
-        retryable: true
-      };
-    }
-
-    return {
-      ok: false,
-      error: "UNKNOWN_ERROR",
-      message: "Native host returned an invalid debug log write response.",
       retryable: true
     };
   } catch (error) {

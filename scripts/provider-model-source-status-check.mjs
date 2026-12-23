@@ -131,9 +131,18 @@ async function runOptionsWithCatalogSource(source) {
     join(tempSharedDir, "nativeHostUpdate.js"),
     transpile("src/shared/nativeHostUpdate.ts")
   );
+  writeFileSync(join(tempSharedDir, "requestId.js"), transpile("src/shared/requestId.ts"));
+  writeFileSync(
+    join(tempOptionsDir, "nativeHost.js"),
+    transpile("src/options/nativeHost.ts")
+      .replace("../shared/requestId", "../shared/requestId.js")
+      .replace("../shared/nativeHostUpdate", "../shared/nativeHostUpdate.js")
+  );
   writeFileSync(
     join(tempOptionsDir, "main.js"),
     transpile("src/options/main.ts")
+      .replace("../shared/requestId", "../shared/requestId.js")
+      .replace("./nativeHost", "./nativeHost.js")
       .replace("../shared/nativeHostUpdate", "../shared/nativeHostUpdate.js")
       .replace("../shared/providers", "../shared/providers.js")
       .replace("../shared/options", "../shared/options.js")
@@ -154,6 +163,11 @@ async function runOptionsWithCatalogSource(source) {
     removeEventListener() {}
   };
   let storedOptions = { enabled: true, provider: "codex", codexModel: "saved-custom-model" };
+  let onChange;
+  Object.defineProperty(navigator, "locks", {
+    configurable: true,
+    value: { request: async (_key, action) => action() }
+  });
   global.chrome = {
     i18n: {
       getUILanguage() {
@@ -161,6 +175,7 @@ async function runOptionsWithCatalogSource(source) {
       }
     },
     storage: {
+      onChanged: { addListener(listener) { onChange = listener; } },
       local: {
         async get() {
           return { hoverTransPort: storedOptions };
@@ -248,6 +263,18 @@ async function runOptionsWithCatalogSource(source) {
     assert.equal(elements.get("#provider-model").value, "gpt-6-luna");
     assert.equal(storedOptions.codexModel, undefined);
     assert.equal(storedOptions.modelsByProvider.codex, undefined);
+
+    const before = storedOptions;
+    storedOptions = { ...before, enabled: false };
+    // Simulate a popup write arriving before the storage event is delivered.
+    const timeout = elements.get("#timeout-ms");
+    timeout.value = "40";
+    for (const listener of timeout.listeners.get("change")) listener();
+    await settlePromises();
+    assert.equal(storedOptions.enabled, false);
+    assert.equal(storedOptions.timeoutMs, 40000);
+    onChange({ hoverTransPort: { oldValue: before, newValue: storedOptions } }, "local");
+    assert.equal(elements.get("#enabled").checked, false);
 
     const { getModelForProvider } = await import(pathToFileURL(join(tempSharedDir, "options.js")).href);
     assert.equal(getModelForProvider(undefined, "gemini"), "gemini-3.5-flash-lite");

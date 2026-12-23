@@ -217,7 +217,11 @@ fn is_allowed_field_value(value: &Value) -> bool {
 fn summarize_log_message(message: &str) -> String {
     let mut summarized = message.split_whitespace().collect::<Vec<_>>().join(" ");
     if summarized.len() > MAX_FIELD_STRING_LEN {
-        summarized.truncate(MAX_FIELD_STRING_LEN);
+        let mut end = MAX_FIELD_STRING_LEN;
+        while !summarized.is_char_boundary(end) {
+            end -= 1;
+        }
+        summarized.truncate(end);
     }
     summarized
 }
@@ -230,4 +234,22 @@ fn current_timestamp() -> String {
         .map(|duration| duration.as_millis())
         .unwrap_or(0);
     json!(millis).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncation_preserves_utf8_boundaries_and_the_byte_limit() {
+        for text in ["가", "🦀", "é"] {
+            for prefix in 0..text.len() {
+                let input = format!("{}{}", "x".repeat(prefix), text.repeat(250));
+                let result = summarize_log_message(&input);
+                assert!(input.starts_with(&result));
+                assert!(result.len() <= MAX_FIELD_STRING_LEN);
+                assert!(result.len() + text.len() > MAX_FIELD_STRING_LEN);
+            }
+        }
+    }
 }

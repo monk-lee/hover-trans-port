@@ -305,6 +305,12 @@ function insertInlineNode(target: TranslationTarget, node: HTMLElement): boolean
 }
 
 export class InlineRenderer {
+  clear(): void {
+    for (const node of document.querySelectorAll(`[${INLINE_ATTRIBUTE}="true"][${INLINE_OWNER_ATTRIBUTE}]`)) {
+      node.remove();
+    }
+  }
+
   getRenderedStatus(target: TranslationTarget): InlineRenderedStatus | null {
     const node = findExistingInline(target.sourceElement.ownerKey);
 

@@ -162,6 +162,7 @@ export type ExtensionRequest =
     }
   | SubtitleTranslationCacheRequest
   | SubtitleTrackTranslationRequest
+  | { type: "CANCEL_SUBTITLE_TRANSLATION"; requestId: string }
   | SubtitleTranslationProgressMessage
   | SubtitleTranslationChunkResultMessage
   | {
@@ -186,6 +187,7 @@ export type TranslationResultResponse =
       ok: false;
       provider?: ProviderId;
       error:
+        | "TRANSLATION_CANCELED"
         | "NO_TRANSLATION_TARGET"
         | "NATIVE_HOST_UNAVAILABLE"
         | "NATIVE_HOST_UPDATE_REQUIRED"
@@ -221,6 +223,7 @@ export type SubtitleTranslationCacheResponse =
       requestId: string;
       ok: false;
       error:
+        | "TRANSLATION_CANCELED"
         | "NATIVE_HOST_UNAVAILABLE"
         | "NATIVE_HOST_UPDATE_REQUIRED"
         | "NATIVE_HOST_UNSUPPORTED"
@@ -249,6 +252,7 @@ export type SubtitleTranslationResultResponse =
       ok: false;
       provider?: ProviderId;
       error:
+        | "TRANSLATION_CANCELED"
         | "NATIVE_HOST_UNAVAILABLE"
         | "NATIVE_HOST_UPDATE_REQUIRED"
         | "NATIVE_HOST_UNSUPPORTED"

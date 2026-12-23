@@ -1,3 +1,4 @@
+import { createRequestId } from "../shared/requestId";
 import type {
   ExtensionRequest,
   ExtensionResponse,
@@ -15,6 +16,7 @@ import {
 import {
   DEFAULT_EXTENSION_ENABLED,
   normalizeEnabled,
+  updateStoredOptions,
   normalizeProvider,
   type StoredOptions
 } from "../shared/options";
@@ -30,14 +32,6 @@ const openOptionsButton =
   document.querySelector<HTMLButtonElement>("#open-options");
 
 type PopupStatusState = "ready" | "warning" | "error" | "muted" | "checking";
-
-function createRequestId(): string {
-  if ("randomUUID" in crypto) {
-    return crypto.randomUUID();
-  }
-
-  return `${Date.now()}-${Math.random()}`;
-}
 
 function setStatus(
   title: string,
@@ -62,13 +56,8 @@ async function getStoredOptions(): Promise<StoredOptions> {
 }
 
 async function saveEnabled(enabled: boolean): Promise<void> {
-  const options = await getStoredOptions();
-
-  await chrome.storage.local.set({
-    hoverTransPort: {
-      ...options.hoverTransPort,
-      enabled
-    }
+  await updateStoredOptions((options) => {
+    options.enabled = enabled;
   });
 }
 
@@ -107,7 +96,9 @@ async function getNativeHostUpdateStatus(): Promise<
   return undefined;
 }
 
-async function checkSelectedProviderStatus(options: StoredOptions): Promise<void> {
+let refreshSequence = 0;
+
+async function checkSelectedProviderStatus(options: StoredOptions, sequence: number): Promise<void> {
   const selectedProvider = normalizeProvider(options.hoverTransPort?.provider);
   const providerId = resolveProviderForModel(selectedProvider);
   const providerLabel = getProviderLabel(providerId);
@@ -121,6 +112,7 @@ async function checkSelectedProviderStatus(options: StoredOptions): Promise<void
     provider: selectedProvider
   });
 
+  if (sequence !== refreshSequence) return;
   if (response?.type !== "PROVIDER_STATUS" || response.requestId !== requestId) {
     setStatus("Status unavailable", "Open Options to check diagnostics.", "error");
     return;
@@ -158,7 +150,9 @@ async function checkSelectedProviderStatus(options: StoredOptions): Promise<void
 }
 
 async function refreshPopup(): Promise<void> {
+  const sequence = ++refreshSequence;
   const options = await getStoredOptions();
+  if (sequence !== refreshSequence) return;
   const enabled = normalizeEnabled(options.hoverTransPort?.enabled);
 
   if (enabledInput) {
@@ -175,6 +169,7 @@ async function refreshPopup(): Promise<void> {
   setStatus("Checking", `Checking ${providerLabel}...`, "checking");
 
   const updateStatus = await getNativeHostUpdateStatus();
+  if (sequence !== refreshSequence) return;
   if (nativeHostUpdateNeedsAttention(updateStatus)) {
     const message = formatNativeHostUpdateStatusForUser(
       updateStatus,
@@ -184,19 +179,18 @@ async function refreshPopup(): Promise<void> {
     return;
   }
 
-  await checkSelectedProviderStatus(options);
+  await checkSelectedProviderStatus(options, sequence);
 }
 
 enabledInput?.addEventListener("change", () => {
+  ++refreshSequence;
   const enabled = enabledInput.checked ?? DEFAULT_EXTENSION_ENABLED;
   setStatus(enabled ? "Checking" : "Disabled", "Saving...", "checking");
 
-  saveEnabled(enabled)
-    .then(refreshPopup)
-    .catch((error: unknown) => {
-      const message = error instanceof Error ? error.message : "Unknown error";
-      setStatus("Save failed", message, "error");
-    });
+  saveEnabled(enabled).catch((error: unknown) => {
+    const message = error instanceof Error ? error.message : "Unknown error";
+    setStatus("Save failed", message, "error");
+  });
 });
 
 openOptionsButton?.addEventListener("click", () => {
@@ -204,6 +198,12 @@ openOptionsButton?.addEventListener("click", () => {
     const message = error instanceof Error ? error.message : "Unknown error";
     setStatus("Options unavailable", message, "error");
   });
+});
+
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === "local" && changes.hoverTransPort) {
+    void refreshPopup().catch(() => setStatus("Status unavailable", "Open Options.", "error"));
+  }
 });
 
 refreshPopup().catch((error: unknown) => {

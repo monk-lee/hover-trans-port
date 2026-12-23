@@ -1,10 +1,7 @@
 import "./options.css";
-import type {
-  ExtensionRequest,
-  ExtensionResponse,
-  NativeHostUpdateStoredStatus
-} from "../shared/messages";
-import { formatNativeHostUpdateStatusForUser } from "../shared/nativeHostUpdate";
+import type { ExtensionRequest, ExtensionResponse } from "../shared/messages";
+import { createRequestId } from "../shared/requestId";
+import { loadNativeHostUpdateStatus, setNativeHostUpdateStatus } from "./nativeHost";
 import {
   getFallbackModelCatalog,
   formatProviderUnavailableMessage,
@@ -17,18 +14,16 @@ import {
 import {
   COMMON_TARGET_LANGUAGES,
   CUSTOM_TARGET_LANG_VALUE,
-  DEFAULT_CACHE_ENABLED,
-  DEFAULT_DEBUG_LOGGING,
-  DEFAULT_EXTENSION_ENABLED,
   DEFAULT_PROVIDER,
   DEFAULT_TRIGGER_HOTKEY,
   DEFAULT_TIMEOUT_MS,
   DEFAULT_YOUTUBE_SUBTITLE_TIMEOUT_MS,
-  getBrowserTargetLang,
+  getBrowserDefaultTargetLang,
   getModelForProvider,
   normalizeCacheEnabled,
   normalizeDebugLogging,
   normalizeEnabled,
+  updateStoredOptions,
   normalizeNativeHostUpdateAutoCheck,
   normalizeProvider,
   normalizeProviderModel,
@@ -69,31 +64,8 @@ const triggerHotkeyResetButton =
 const triggerHotkeyStatus =
   document.querySelector<HTMLParagraphElement>("#trigger-hotkey-status");
 const saveState = document.querySelector<HTMLParagraphElement>("#save-state");
-const nativeHostPingButton =
-  document.querySelector<HTMLButtonElement>("#native-host-ping");
-const nativeHostStatus =
-  document.querySelector<HTMLParagraphElement>("#native-host-status");
 const nativeHostUpdateAutoCheckInput = document.querySelector<HTMLInputElement>(
   "#native-host-update-auto-check"
-);
-const nativeHostUpdateStatus = document.querySelector<HTMLParagraphElement>(
-  "#native-host-update-status"
-);
-const nativeHostUpdateCheckButton =
-  document.querySelector<HTMLButtonElement>("#native-host-update-check");
-const nativeHostUpdateApplyButton =
-  document.querySelector<HTMLButtonElement>("#native-host-update-apply");
-const nativeHostUpdateCurrentVersion = document.querySelector<HTMLElement>(
-  "#native-host-update-current-version"
-);
-const nativeHostUpdateLatestVersion = document.querySelector<HTMLElement>(
-  "#native-host-update-latest-version"
-);
-const nativeHostUpdateLastChecked = document.querySelector<HTMLElement>(
-  "#native-host-update-last-checked"
-);
-const nativeHostUpdateNextCheck = document.querySelector<HTMLElement>(
-  "#native-host-update-next-check"
 );
 const providerInput = document.querySelector<HTMLSelectElement>("#provider");
 const providerStatusCheckButton =
@@ -128,14 +100,11 @@ const cacheStatus =
   document.querySelector<HTMLParagraphElement>("#cache-status");
 const DEBUG_LOG_MAX_BYTES = 32 * 1024;
 const DEBUG_LOG_MAX_LINES = 200;
-let currentTriggerHotkey: TriggerHotkey = DEFAULT_TRIGGER_HOTKEY;
 let isRecordingTriggerHotkey = false;
 const pendingModifierCodes = new Set<ModifierTriggerCode>();
 let currentModelCatalog: ProviderModelCatalog | undefined;
 const providerModelCatalogCache = new Map<ProviderId, ProviderModelCatalog>();
 let providerStatusCheckSequence = 0;
-let nativeHostUpdateApplyAvailable = false;
-let isApplyingNativeHostUpdate = false;
 
 function setSaveState(message: string) {
   if (saveState) {
@@ -150,8 +119,6 @@ function setTriggerHotkeyStatus(message: string) {
 }
 
 function setTriggerHotkeyInput(hotkey: TriggerHotkey) {
-  currentTriggerHotkey = hotkey;
-
   if (triggerHotkeyDisplay) {
     triggerHotkeyDisplay.textContent = formatTriggerHotkey(hotkey);
   }
@@ -166,89 +133,6 @@ function setTriggerHotkeyRecordingState(recording: boolean) {
       "aria-pressed",
       recording ? "true" : "false"
     );
-  }
-}
-
-function setNativeHostStatus(message: string) {
-  if (nativeHostStatus) {
-    nativeHostStatus.textContent = message;
-  }
-}
-
-function setNativeHostUpdateStatus(message: string) {
-  if (nativeHostUpdateStatus) {
-    nativeHostUpdateStatus.textContent = message;
-  }
-}
-
-function setNativeHostUpdateApplyEnabled(enabled: boolean) {
-  nativeHostUpdateApplyAvailable = enabled;
-
-  if (nativeHostUpdateApplyButton) {
-    nativeHostUpdateApplyButton.disabled = !enabled;
-  }
-}
-
-function setNativeHostUpdateChecking(checking: boolean) {
-  if (nativeHostUpdateCheckButton) {
-    nativeHostUpdateCheckButton.disabled = checking;
-    nativeHostUpdateCheckButton.textContent = checking
-      ? "Checking..."
-      : "Check for Updates";
-  }
-}
-
-function setNativeHostUpdateApplying(applying: boolean) {
-  if (nativeHostUpdateApplyButton) {
-    nativeHostUpdateApplyButton.disabled =
-      applying || !nativeHostUpdateApplyAvailable;
-    nativeHostUpdateApplyButton.textContent = applying
-      ? "Updating..."
-      : "Update Native Host";
-  }
-}
-
-function setNativeHostUpdateMeta(
-  currentVersion: string,
-  latestVersion: string,
-  lastChecked: string,
-  nextCheck: string
-) {
-  if (nativeHostUpdateCurrentVersion) {
-    nativeHostUpdateCurrentVersion.textContent = currentVersion;
-  }
-
-  if (nativeHostUpdateLatestVersion) {
-    nativeHostUpdateLatestVersion.textContent = latestVersion;
-  }
-
-  if (nativeHostUpdateLastChecked) {
-    nativeHostUpdateLastChecked.textContent = lastChecked;
-  }
-
-  if (nativeHostUpdateNextCheck) {
-    nativeHostUpdateNextCheck.textContent = nextCheck;
-  }
-}
-
-function formatNativeHostUpdateDateTime(timestamp: number | undefined): string {
-  if (typeof timestamp !== "number" || !Number.isFinite(timestamp)) {
-    return "Unknown";
-  }
-
-  const date = new Date(timestamp);
-
-  if (!Number.isFinite(date.getTime())) {
-    return "Unknown";
-  }
-
-  try {
-    return new Intl.DateTimeFormat(undefined, {
-      dateStyle: "medium",
-      timeStyle: "short"
-    }).format(date);
-  } catch {
-    return "Unknown";
   }
 }
 
@@ -312,14 +196,6 @@ function setDebugLogViewVisible(visible: boolean) {
   }
 }
 
-function createRequestId(): string {
-  if ("randomUUID" in crypto) {
-    return crypto.randomUUID();
-  }
-
-  return `${Date.now()}-${Math.random()}`;
-}
-
 function timeoutMsToSeconds(
   timeoutMs: number | undefined,
   normalize: (timeoutMs: number | string | undefined) => number = normalizeTimeoutMs
@@ -338,21 +214,6 @@ function timeoutSecondsInputToMs(
   }
 
   return normalize(Number(trimmed) * 1000);
-}
-
-function getBrowserLocaleCandidates(): Array<string | undefined> {
-  const chromeLanguage =
-    typeof chrome !== "undefined" && chrome.i18n?.getUILanguage
-      ? chrome.i18n.getUILanguage()
-      : undefined;
-  const navigatorLanguage =
-    typeof navigator !== "undefined" ? navigator.language : undefined;
-
-  return [chromeLanguage, navigatorLanguage];
-}
-
-function getBrowserDefaultTargetLang(): string {
-  return getBrowserTargetLang(getBrowserLocaleCandidates());
 }
 
 function isCommonTargetLanguage(
@@ -585,7 +446,7 @@ async function acceptRecordedTriggerHotkey(hotkey: TriggerHotkey) {
   setTriggerHotkeyStatus("Saving...");
 
   try {
-    await saveOptions();
+    await saveOptions({ triggerHotkey: hotkey });
     stopTriggerHotkeyRecording("Saved.");
   } catch (error: unknown) {
     const message = error instanceof Error ? error.message : "Unknown error";
@@ -707,7 +568,14 @@ async function loadOptions() {
     "hoverTransPort"
   )) as StoredOptions;
 
-  if (enabledInput) {
+  renderStoredOptions(options);
+}
+
+function renderStoredOptions(options: StoredOptions, previous?: HoverTransPortOptions) {
+  const changed = (key: keyof HoverTransPortOptions) =>
+    !previous || JSON.stringify(previous[key]) !== JSON.stringify(options.hoverTransPort?.[key]);
+
+  if (enabledInput && changed("enabled")) {
     enabledInput.checked = normalizeEnabled(options.hoverTransPort?.enabled);
   }
 
@@ -715,28 +583,30 @@ async function loadOptions() {
     options.hoverTransPort?.targetLang,
     getBrowserDefaultTargetLang()
   );
-  setTargetLanguageInputs(selectedTargetLang);
-  setTriggerHotkeyInput(
-    normalizeTriggerHotkey(options.hoverTransPort?.triggerHotkey)
-  );
+  if (changed("targetLang")) setTargetLanguageInputs(selectedTargetLang);
+  if (changed("triggerHotkey")) {
+    setTriggerHotkeyInput(normalizeTriggerHotkey(options.hoverTransPort?.triggerHotkey));
+  }
 
   const selectedProvider = normalizeProvider(options.hoverTransPort?.provider);
 
-  if (providerInput) {
+  if (providerInput && changed("provider")) {
     providerInput.value =
       selectedProvider === "auto" ? DEFAULT_PROVIDER : selectedProvider;
   }
 
-  setProviderModelInput(selectedProvider, options.hoverTransPort);
+  if (changed("provider") || changed("modelsByProvider") || changed("codexModel")) {
+    setProviderModelInput(selectedProvider, options.hoverTransPort);
+  }
 
-  if (timeoutInput) {
+  if (timeoutInput && changed("timeoutMs")) {
     timeoutInput.value = String(
       timeoutMsToSeconds(options.hoverTransPort?.timeoutMs)
     );
     timeoutInput.placeholder = String(DEFAULT_TIMEOUT_MS / 1000);
   }
 
-  if (youtubeSubtitleTimeoutInput) {
+  if (youtubeSubtitleTimeoutInput && changed("youtubeSubtitleTimeoutMs")) {
     youtubeSubtitleTimeoutInput.value = String(
       timeoutMsToSeconds(
         options.hoverTransPort?.youtubeSubtitleTimeoutMs,
@@ -748,19 +618,19 @@ async function loadOptions() {
     );
   }
 
-  if (cacheEnabledInput) {
+  if (cacheEnabledInput && changed("cacheEnabled")) {
     cacheEnabledInput.checked = normalizeCacheEnabled(
       options.hoverTransPort?.cacheEnabled
     );
   }
 
-  if (debugLoggingInput) {
+  if (debugLoggingInput && changed("debugLogging")) {
     debugLoggingInput.checked = normalizeDebugLogging(
       options.hoverTransPort?.debugLogging
     );
   }
 
-  if (nativeHostUpdateAutoCheckInput) {
+  if (nativeHostUpdateAutoCheckInput && changed("nativeHostUpdateAutoCheck")) {
     nativeHostUpdateAutoCheckInput.checked = normalizeNativeHostUpdateAutoCheck(
       options.hoverTransPort?.nativeHostUpdateAutoCheck
     );
@@ -840,56 +710,28 @@ async function loadDebugLogContent() {
   setDebugLogContent(`${prefix}${formatDebugLogContent(response.content)}`);
 }
 
-async function saveOptions(modelAction?: "select" | "reset") {
-  const current = (await chrome.storage.local.get(
-    "hoverTransPort"
-  )) as StoredOptions;
-  const selectedProvider = getSelectedProvider();
-  const modelProvider = resolveProviderForModel(selectedProvider);
-  const nextOptions: HoverTransPortOptions = {
-    ...current.hoverTransPort,
-    enabled: enabledInput?.checked ?? DEFAULT_EXTENSION_ENABLED,
-    targetLang: getSelectedTargetLangForSave(),
-    provider: selectedProvider,
-    modelsByProvider: current.hoverTransPort?.modelsByProvider,
-    codexModel: current.hoverTransPort?.codexModel,
-    triggerHotkey: currentTriggerHotkey,
-    timeoutMs: timeoutSecondsInputToMs(timeoutInput?.value),
-    youtubeSubtitleTimeoutMs: timeoutSecondsInputToMs(
-      youtubeSubtitleTimeoutInput?.value,
-      normalizeYouTubeSubtitleTimeoutMs
-    ),
-    cacheEnabled: cacheEnabledInput?.checked ?? DEFAULT_CACHE_ENABLED,
-    debugLogging: debugLoggingInput?.checked ?? DEFAULT_DEBUG_LOGGING,
-    nativeHostUpdateAutoCheck: normalizeNativeHostUpdateAutoCheck(
-      nativeHostUpdateAutoCheckInput?.checked
-    )
-  };
+async function saveOptions(patch: HoverTransPortOptions) {
+  await updateStoredOptions((options) => Object.assign(options, patch));
+  setSaveState("Saved.");
+}
 
-  if (modelAction === "reset") {
+async function saveModel(modelAction: "select" | "reset") {
+  const modelProvider = resolveProviderForModel(getSelectedProvider());
+  const selectedModel = normalizeProviderModel(modelProvider, providerModelInput?.value);
+
+  await updateStoredOptions((nextOptions) => {
     nextOptions.modelsByProvider = { ...nextOptions.modelsByProvider };
-    delete nextOptions.modelsByProvider[modelProvider];
-    if (modelProvider === "codex") {
-      delete nextOptions.codexModel;
+    if (modelAction === "select") {
+      nextOptions.modelsByProvider[modelProvider] = selectedModel;
+      if (modelProvider === "codex") {
+        nextOptions.codexModel = selectedModel;
+      }
+    } else {
+      delete nextOptions.modelsByProvider[modelProvider];
+      if (modelProvider === "codex") {
+        delete nextOptions.codexModel;
+      }
     }
-  } else if (modelAction === "select") {
-    const selectedModel = normalizeProviderModel(
-      modelProvider,
-      providerModelInput?.value
-    );
-
-    nextOptions.modelsByProvider = {
-      ...current.hoverTransPort?.modelsByProvider,
-      [modelProvider]: selectedModel
-    };
-    nextOptions.codexModel =
-      modelProvider === "codex"
-        ? selectedModel
-        : current.hoverTransPort?.codexModel;
-  }
-
-  await chrome.storage.local.set({
-    hoverTransPort: nextOptions
   });
   setSaveState("Saved.");
 }
@@ -901,23 +743,7 @@ async function resetProviderModel() {
     getProviderModelCatalog(selectedProvider).defaultModel
   );
 
-  await saveOptions("reset");
-}
-
-function formatNativeHostReadyStatus(
-  response: Extract<ExtensionResponse, { type: "NATIVE_HOST_STATUS"; ok: true }>
-): string {
-  const details = [
-    `Host ${response.hostVersion}`,
-    `Protocol ${response.protocolVersion}`,
-    `Bridge ${response.bridgeVersion}`
-  ];
-
-  if (response.appVersion) {
-    details.push(`App ${response.appVersion}`);
-  }
-
-  return `Connected. ${details.join(" · ")}.`;
+  await saveModel("reset");
 }
 
 function formatProviderModelCatalogSourceStatus(
@@ -931,218 +757,6 @@ function formatProviderModelCatalogSourceStatus(
   return catalog.source === "cli"
     ? `Models loaded from ${providerLabel}.`
     : "Models loaded from fallback aliases.";
-}
-
-async function checkNativeHost() {
-  const requestId = createRequestId();
-  setNativeHostStatus("Checking...");
-
-  const response = await chrome.runtime.sendMessage<
-    ExtensionRequest,
-    ExtensionResponse
-  >({
-    type: "CHECK_NATIVE_HOST",
-    requestId
-  });
-
-  if (response?.type !== "NATIVE_HOST_STATUS" || response.requestId !== requestId) {
-    setNativeHostStatus("Native Host check returned an invalid response.");
-    return;
-  }
-
-  if (response.ok) {
-    setNativeHostStatus(formatNativeHostReadyStatus(response));
-    return;
-  }
-
-  if (response.error === "NATIVE_HOST_UNAVAILABLE") {
-    setNativeHostStatus("Native Host is not installed or not reachable.");
-    return;
-  }
-
-  if (response.error === "NATIVE_HOST_UPDATE_REQUIRED") {
-    setNativeHostStatus(`${response.message} Install or update the Native Host.`);
-    return;
-  }
-
-  if (response.error === "NATIVE_HOST_UNSUPPORTED") {
-    setNativeHostStatus(`${response.message} Update this extension.`);
-    return;
-  }
-
-  setNativeHostStatus(response.message);
-}
-
-function renderNativeHostUpdateStatus(
-  status: NativeHostUpdateStoredStatus | undefined
-) {
-  if (!status) {
-    setNativeHostUpdateStatus("Update status not checked.");
-    setNativeHostUpdateMeta("Unknown", "Unknown", "Never", "Unknown");
-    setNativeHostUpdateApplyEnabled(false);
-    return;
-  }
-
-  const lastChecked = formatNativeHostUpdateDateTime(status.checkedAt);
-  const nextCheck = formatNativeHostUpdateDateTime(status.nextCheckAt);
-
-  if (!status.ok) {
-    setNativeHostUpdateStatus(
-      formatNativeHostUpdateStatusForUser(status, navigator.platform).detail
-    );
-    setNativeHostUpdateMeta("Unknown", "Unknown", lastChecked, nextCheck);
-    setNativeHostUpdateApplyEnabled(false);
-    return;
-  }
-
-  setNativeHostUpdateMeta(
-    status.installedVersion,
-    status.latestVersion,
-    lastChecked,
-    nextCheck
-  );
-
-  if (status.updateAvailable) {
-    setNativeHostUpdateStatus(
-      formatNativeHostUpdateStatusForUser(status, navigator.platform).detail
-    );
-    setNativeHostUpdateApplyEnabled(true);
-    return;
-  }
-
-  setNativeHostUpdateStatus(
-    formatNativeHostUpdateStatusForUser(status, navigator.platform).detail
-  );
-  setNativeHostUpdateApplyEnabled(false);
-}
-
-async function loadNativeHostUpdateStatus() {
-  const requestId = createRequestId();
-  const response = await chrome.runtime.sendMessage<
-    ExtensionRequest,
-    ExtensionResponse
-  >({
-    type: "GET_STORED_NATIVE_HOST_UPDATE_STATUS",
-    requestId
-  });
-
-  if (
-    response?.type === "NATIVE_HOST_UPDATE_STATUS" &&
-    response.requestId === requestId
-  ) {
-    renderNativeHostUpdateStatus(response.status);
-  }
-}
-
-async function checkNativeHostUpdate() {
-  const requestId = createRequestId();
-  setNativeHostUpdateStatus("Checking for updates...");
-  setNativeHostUpdateApplyEnabled(false);
-  setNativeHostUpdateChecking(true);
-
-  try {
-    const response = await chrome.runtime.sendMessage<
-      ExtensionRequest,
-      ExtensionResponse
-    >({
-      type: "CHECK_NATIVE_HOST_UPDATE",
-      requestId
-    });
-
-    if (
-      response?.type === "NATIVE_HOST_UPDATE_STATUS" &&
-      response.requestId === requestId
-    ) {
-      renderNativeHostUpdateStatus(response.status);
-      return;
-    }
-
-    setNativeHostUpdateStatus("Could not check for updates.");
-  } finally {
-    setNativeHostUpdateChecking(false);
-  }
-}
-
-async function getStoredNativeHostUpdateStatus() {
-  const requestId = createRequestId();
-  const response = await chrome.runtime.sendMessage<
-    ExtensionRequest,
-    ExtensionResponse
-  >({
-    type: "GET_STORED_NATIVE_HOST_UPDATE_STATUS",
-    requestId
-  });
-
-  if (
-    response?.type === "NATIVE_HOST_UPDATE_STATUS" &&
-    response.requestId === requestId
-  ) {
-    return response.status;
-  }
-
-  return undefined;
-}
-
-async function applyNativeHostUpdate() {
-  if (isApplyingNativeHostUpdate) {
-    return;
-  }
-
-  isApplyingNativeHostUpdate = true;
-  setNativeHostUpdateApplying(true);
-
-  try {
-    const status = await getStoredNativeHostUpdateStatus();
-    const canRetry = status?.ok === true && status.updateAvailable === true;
-
-    if (!canRetry) {
-      setNativeHostUpdateStatus("No native host update is available.");
-      setNativeHostUpdateApplyEnabled(false);
-      return;
-    }
-
-    const requestId = createRequestId();
-    setNativeHostUpdateStatus("Updating native host...");
-    const response = await chrome.runtime.sendMessage<
-      ExtensionRequest,
-      ExtensionResponse
-    >({
-      type: "UPDATE_NATIVE_HOST",
-      requestId,
-      targetTag: status.latestTag,
-      targetVersion: status.latestVersion
-    });
-
-    if (
-      response?.type === "NATIVE_HOST_UPDATE_RESULT" &&
-      response.requestId === requestId &&
-      response.ok
-    ) {
-      setNativeHostUpdateStatus(
-        `Updated native host to ${response.installedVersion}.`
-      );
-      setNativeHostUpdateApplyEnabled(false);
-      await checkNativeHost();
-      await checkNativeHostUpdate();
-      return;
-    }
-
-    if (
-      response?.type === "NATIVE_HOST_UPDATE_RESULT" &&
-      response.requestId === requestId &&
-      !response.ok
-    ) {
-      setNativeHostUpdateStatus(response.message);
-      setNativeHostUpdateApplyEnabled(canRetry);
-      return;
-    }
-
-    setNativeHostUpdateStatus("Native host update failed.");
-    setNativeHostUpdateApplyEnabled(canRetry);
-  } finally {
-    isApplyingNativeHostUpdate = false;
-    setNativeHostUpdateApplying(false);
-  }
 }
 
 async function checkProviderStatus() {
@@ -1290,10 +904,16 @@ async function clearDebugLog() {
   await loadDebugLogContent();
 }
 
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area !== "local" || !changes.hoverTransPort) return;
+  const { oldValue, newValue } = changes.hoverTransPort;
+  renderStoredOptions({ hoverTransPort: newValue as HoverTransPortOptions }, oldValue as HoverTransPortOptions);
+});
+
 populateTargetLanguageOptions();
 
 enabledInput?.addEventListener("change", () => {
-  saveOptions().catch((error: unknown) => {
+  saveOptions({ enabled: enabledInput.checked }).catch((error: unknown) => {
     const message = error instanceof Error ? error.message : "Unknown error";
     setSaveState(message);
   });
@@ -1306,27 +926,21 @@ targetLanguageInput?.addEventListener("change", () => {
     targetLanguageCustomInput?.focus();
   }
 
-  saveOptions().catch((error: unknown) => {
+  saveOptions({ targetLang: getSelectedTargetLangForSave() }).catch((error: unknown) => {
     const message = error instanceof Error ? error.message : "Unknown error";
     setSaveState(message);
   });
 });
 
 targetLanguageCustomInput?.addEventListener("change", () => {
-  saveOptions().catch((error: unknown) => {
+  saveOptions({ targetLang: getSelectedTargetLangForSave() }).catch((error: unknown) => {
     const message = error instanceof Error ? error.message : "Unknown error";
     setSaveState(message);
   });
 });
 
 providerInput?.addEventListener("change", () => {
-  chrome.storage.local
-    .get("hoverTransPort")
-    .then((current) => {
-      const storedOptions = current as StoredOptions;
-      setProviderModelInput(getSelectedProvider(), storedOptions.hoverTransPort);
-      return saveOptions();
-    })
+  saveOptions({ provider: getSelectedProvider() })
     .then(checkProviderStatus)
     .catch((error: unknown) => {
       const message = error instanceof Error ? error.message : "Unknown error";
@@ -1336,7 +950,7 @@ providerInput?.addEventListener("change", () => {
 });
 
 providerModelInput?.addEventListener("change", () => {
-  saveOptions("select").catch((error: unknown) => {
+  saveModel("select").catch((error: unknown) => {
     const message = error instanceof Error ? error.message : "Unknown error";
     setSaveState(message);
   });
@@ -1349,7 +963,7 @@ timeoutInput?.addEventListener("change", () => {
     );
   }
 
-  saveOptions().catch((error: unknown) => {
+  saveOptions({ timeoutMs: timeoutSecondsInputToMs(timeoutInput.value) }).catch((error: unknown) => {
     const message = error instanceof Error ? error.message : "Unknown error";
     setSaveState(message);
   });
@@ -1368,21 +982,21 @@ youtubeSubtitleTimeoutInput?.addEventListener("change", () => {
     );
   }
 
-  saveOptions().catch((error: unknown) => {
+  saveOptions({ youtubeSubtitleTimeoutMs: timeoutSecondsInputToMs(youtubeSubtitleTimeoutInput.value, normalizeYouTubeSubtitleTimeoutMs) }).catch((error: unknown) => {
     const message = error instanceof Error ? error.message : "Unknown error";
     setSaveState(message);
   });
 });
 
 cacheEnabledInput?.addEventListener("change", () => {
-  saveOptions().catch((error: unknown) => {
+  saveOptions({ cacheEnabled: cacheEnabledInput.checked }).catch((error: unknown) => {
     const message = error instanceof Error ? error.message : "Unknown error";
     setSaveState(message);
   });
 });
 
 nativeHostUpdateAutoCheckInput?.addEventListener("change", () => {
-  saveOptions()
+  saveOptions({ nativeHostUpdateAutoCheck: nativeHostUpdateAutoCheckInput.checked })
     .then(loadNativeHostUpdateStatus)
     .catch((error: unknown) => {
       const message = error instanceof Error ? error.message : "Unknown error";
@@ -1403,7 +1017,7 @@ triggerHotkeyRecordButton?.addEventListener("click", () => {
 triggerHotkeyResetButton?.addEventListener("click", () => {
   stopTriggerHotkeyRecording();
   setTriggerHotkeyInput(DEFAULT_TRIGGER_HOTKEY);
-  saveOptions()
+  saveOptions({ triggerHotkey: DEFAULT_TRIGGER_HOTKEY })
     .then(() => {
       setTriggerHotkeyStatus("Saved.");
     })
@@ -1415,7 +1029,7 @@ triggerHotkeyResetButton?.addEventListener("click", () => {
 });
 
 debugLoggingInput?.addEventListener("change", () => {
-  saveOptions()
+  saveOptions({ debugLogging: debugLoggingInput.checked })
     .then(loadDebugLogInfo)
     .then(loadDebugLogContent)
     .catch((error: unknown) => {
@@ -1428,29 +1042,6 @@ providerModelResetButton?.addEventListener("click", () => {
   resetProviderModel().catch((error: unknown) => {
     const message = error instanceof Error ? error.message : "Unknown error";
     setSaveState(message);
-  });
-});
-
-nativeHostPingButton?.addEventListener("click", () => {
-  checkNativeHost().catch((error: unknown) => {
-    const message = error instanceof Error ? error.message : "Unknown error";
-    setNativeHostStatus(message);
-  });
-});
-
-nativeHostUpdateCheckButton?.addEventListener("click", () => {
-  checkNativeHostUpdate().catch((error: unknown) => {
-    setNativeHostUpdateStatus(
-      error instanceof Error ? error.message : "Could not check for updates."
-    );
-  });
-});
-
-nativeHostUpdateApplyButton?.addEventListener("click", () => {
-  applyNativeHostUpdate().catch((error: unknown) => {
-    setNativeHostUpdateStatus(
-      error instanceof Error ? error.message : "Native host update failed."
-    );
   });
 });
 

@@ -107,6 +107,7 @@ writeFileSync(
   join(tempSharedDir, "providers.js"),
   transpile("src/shared/providers.ts")
 );
+writeFileSync(join(tempSharedDir, "requestId.js"), transpile("src/shared/requestId.ts"));
 writeFileSync(join(tempSharedDir, "hotkeys.js"), transpile("src/shared/hotkeys.ts"));
 writeFileSync(
   join(tempSharedDir, "options.js"),
@@ -121,6 +122,7 @@ writeFileSync(
 writeFileSync(
   join(tempPopupDir, "main.js"),
   transpile("src/popup/main.ts")
+    .replace("../shared/requestId", "../shared/requestId.js")
     .replace("../shared/nativeHostUpdate", "../shared/nativeHostUpdate.js")
     .replace("../shared/providers", "../shared/providers.js")
     .replace("../shared/options", "../shared/options.js")
@@ -165,6 +167,7 @@ const sentProviderStatusProviders = [];
 
 global.chrome = {
   storage: {
+    onChanged: { addListener() {} },
     local: {
       async get() {
         return {

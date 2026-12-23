@@ -137,6 +137,21 @@ export function getBrowserTargetLang(
   return DEFAULT_TARGET_LANG;
 }
 
+function getBrowserLocaleCandidates(): Array<string | undefined> {
+  const chromeLanguage =
+    typeof chrome !== "undefined" && chrome.i18n?.getUILanguage
+      ? chrome.i18n.getUILanguage()
+      : undefined;
+  const navigatorLanguage =
+    typeof navigator !== "undefined" ? navigator.language : undefined;
+
+  return [chromeLanguage, navigatorLanguage];
+}
+
+export function getBrowserDefaultTargetLang(): string {
+  return getBrowserTargetLang(getBrowserLocaleCandidates());
+}
+
 type ModelOptions = Pick<HoverTransPortOptions, "modelsByProvider" | "codexModel">;
 
 export function getModelForProvider(
@@ -229,4 +244,39 @@ export function normalizeNativeHostUpdateAutoCheck(
   return typeof enabled === "boolean"
     ? enabled
     : DEFAULT_NATIVE_HOST_UPDATE_AUTO_CHECK;
+}
+
+export function translationSettingsChanged(
+  previous: HoverTransPortOptions | undefined,
+  next: HoverTransPortOptions | undefined
+): boolean {
+  const provider = normalizeProvider(next?.provider);
+  return normalizeEnabled(previous?.enabled) !== normalizeEnabled(next?.enabled) ||
+    previous?.targetLang !== next?.targetLang ||
+    normalizeProvider(previous?.provider) !== provider ||
+    getModelForProvider(previous, provider, "") !== getModelForProvider(next, provider, "");
+}
+
+export function subtitleSettingsChanged(
+  previous: HoverTransPortOptions | undefined,
+  next: HoverTransPortOptions | undefined
+): boolean {
+  return translationSettingsChanged(previous, next) ||
+    normalizeCacheEnabled(previous?.cacheEnabled) !== normalizeCacheEnabled(next?.cacheEnabled) ||
+    normalizeDebugLogging(previous?.debugLogging) !== normalizeDebugLogging(next?.debugLogging) ||
+    normalizeYouTubeSubtitleTimeoutMs(previous?.youtubeSubtitleTimeoutMs) !==
+      normalizeYouTubeSubtitleTimeoutMs(next?.youtubeSubtitleTimeoutMs);
+}
+
+// Popup and Options share an extension origin and a single storage key.
+// Serialize the entire read/modify/write, including concurrent UI changes.
+export async function updateStoredOptions(
+  update: (options: HoverTransPortOptions) => void
+): Promise<void> {
+  await navigator.locks.request("hoverTransPort.settings", async () => {
+    const stored = (await chrome.storage.local.get("hoverTransPort")) as StoredOptions;
+    const next = { ...stored.hoverTransPort };
+    update(next);
+    await chrome.storage.local.set({ hoverTransPort: next });
+  });
 }

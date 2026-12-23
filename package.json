@@ -22,8 +22,10 @@
   "homepage": "https://github.com/monk-lee/hover-trans-port#readme",
   "scripts": {
     "dev": "vite build --watch --mode development",
-    "build": "vite build && node scripts/build-content-script-bundle.mjs",
+    "build": "vite build",
     "typecheck": "tsc --noEmit",
+    "dev:check": "node scripts/dev-watch-check.mjs",
+    "translation-runtime:check": "node scripts/translation-runtime-check.mjs",
     "validate": "node scripts/validate-dist.mjs",
     "native:install": "node scripts/install-native-host.mjs",
     "native:uninstall": "node scripts/uninstall-native-host.mjs",
@@ -61,7 +63,7 @@
     "provider-model-source-status:check": "node scripts/provider-model-source-status-check.mjs",
     "provider-model-catalog:check": "node scripts/provider-model-catalog-check.mjs",
     "translation-latency:check": "node scripts/translation-latency-check.mjs",
-    "verify": "pnpm typecheck && pnpm build && pnpm validate && pnpm hotkey && pnpm provider-options:check && pnpm provider-model-options:check && pnpm provider-model-source-status:check && pnpm provider-model-catalog:check && pnpm translation-latency:check && pnpm popup-options:check && pnpm inline-renderer:check && pnpm translatable-element:check && pnpm hover-tracker:check && pnpm youtube-subtitles-shared:check && pnpm youtube-caption-tracks:check && pnpm youtube-transcript-fetch:check && pnpm youtube-subtitle-ui:check && pnpm youtube-subtitle-session:check && pnpm youtube-subtitle-protocol:check && pnpm helper:test && pnpm native:installer:check && pnpm native:compatibility-check && pnpm native:browser-targets-check && pnpm native:paths-check && pnpm native-host-update:check && pnpm release:workflow-check && pnpm native:cross-platform-workflow-check && pnpm open-source:check",
+    "verify": "pnpm typecheck && pnpm build && pnpm validate && pnpm translation-runtime:check && pnpm hotkey && pnpm provider-options:check && pnpm provider-model-options:check && pnpm provider-model-source-status:check && pnpm provider-model-catalog:check && pnpm translation-latency:check && pnpm popup-options:check && pnpm inline-renderer:check && pnpm translatable-element:check && pnpm hover-tracker:check && pnpm youtube-subtitles-shared:check && pnpm youtube-caption-tracks:check && pnpm youtube-transcript-fetch:check && pnpm youtube-subtitle-ui:check && pnpm youtube-subtitle-session:check && pnpm youtube-subtitle-protocol:check && pnpm helper:test && pnpm native:installer:check && pnpm native:compatibility-check && pnpm native:browser-targets-check && pnpm native:paths-check && pnpm native-host-update:check && pnpm release:workflow-check && pnpm native:cross-platform-workflow-check && pnpm open-source:check",
     "test": "pnpm verify"
   },
   "devDependencies": {

@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::cache_policy::TEXT;
 use rusqlite::{params, Connection};
 
 use crate::cache_key::TranslationCacheKey;
@@ -40,6 +41,7 @@ where
 
     pub fn lookup(&self, key: &TranslationCacheKey) -> rusqlite::Result<Option<CacheHit>> {
         let connection = self.open()?;
+        TEXT.expire(&connection, (self.now)())?;
         let mut statement = connection.prepare(
             "
             SELECT translated_text
@@ -89,7 +91,8 @@ where
     }
 
     pub fn write(&self, key: &TranslationCacheKey, translated_text: &str) -> rusqlite::Result<()> {
-        let connection = self.open()?;
+        let mut db = self.open()?;
+        let connection = db.transaction()?;
         let timestamp = (self.now)();
 
         connection.execute(
@@ -123,7 +126,8 @@ where
             ],
         )?;
 
-        Ok(())
+        TEXT.prune(&connection, timestamp)?;
+        connection.commit()
     }
 
     pub fn clear(&self) -> rusqlite::Result<ClearResult> {

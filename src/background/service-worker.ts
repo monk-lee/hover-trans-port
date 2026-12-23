@@ -19,23 +19,20 @@ import {
   DEFAULT_TIMEOUT_MS,
   DEFAULT_YOUTUBE_SUBTITLE_TIMEOUT_MS,
   normalizeNativeHostUpdateAutoCheck,
+  subtitleSettingsChanged,
   type StoredOptions
 } from "../shared/options";
 import {
   checkNativeHost,
-  checkNativeHostUpdateStatus,
   checkProviderStatus,
-  clearDebugLog,
   clearTranslationCache,
   getSubtitleTranslationCache,
-  getDebugLogContent,
-  getDebugLogInfo,
   getProviderModels,
   translateSubtitleTrack,
-  translateWithNativeHost,
-  updateNativeHost,
-  writeDebugLogEvent
+  translateWithNativeHost
 } from "./nativeClient";
+import { checkNativeHostUpdateStatus, updateNativeHost } from "./nativeUpdate";
+import { clearDebugLog, getDebugLogContent, getDebugLogInfo, writeDebugLogEvent } from "./nativeDebug";
 
 const NATIVE_HOST_UPDATE_ALARM = "native-host-update-check";
 const NATIVE_HOST_UPDATE_STORAGE_KEY = "hoverTransPortNativeHostUpdate";
@@ -44,6 +41,19 @@ const NATIVE_HOST_UPDATE_CHECK_INTERVAL_MINUTES = 24 * 60;
 type NativeHostUpdateStorage = {
   hoverTransPortNativeHostUpdate?: NativeHostUpdateStoredStatus;
 };
+
+// At most one subtitle job owns a tab. A dispatched native call may still
+// finish, but an aborted job cannot stream, enqueue more chunks or cache a track.
+const subtitleJobs = new Map<number, { requestId: string; controller: AbortController }>();
+
+function cancelSubtitleJob(tabId: number, requestId?: string): void {
+  const job = subtitleJobs.get(tabId);
+  if (!job || (requestId && requestId !== job.requestId)) return;
+  job.controller.abort();
+  subtitleJobs.delete(tabId);
+}
+
+chrome.tabs.onRemoved.addListener((tabId) => cancelSubtitleJob(tabId));
 
 let nativeHostUpdateStatusWriteQueue: Promise<void> = Promise.resolve();
 
@@ -302,6 +312,12 @@ chrome.runtime.onStartup.addListener(() => {
 chrome.storage.onChanged.addListener((changes, areaName) => {
   if (areaName !== "local" || !changes.hoverTransPort) {
     return;
+  }
+
+  const updated = changes.hoverTransPort.newValue as StoredOptions["hoverTransPort"];
+  const previous = changes.hoverTransPort.oldValue as StoredOptions["hoverTransPort"];
+  if (updated?.enabled === false || subtitleSettingsChanged(previous, updated)) {
+    for (const tabId of subtitleJobs.keys()) cancelSubtitleJob(tabId);
   }
 
   if (!didNativeHostUpdateAutoCheckChange(changes.hoverTransPort)) {
@@ -672,7 +688,22 @@ chrome.runtime.onMessage.addListener(
       return true;
     }
 
+    if (message.type === "CANCEL_SUBTITLE_TRANSLATION") {
+      const tabId = sender.tab?.id;
+      if (tabId !== undefined) cancelSubtitleJob(tabId, message.requestId);
+      sendResponse({ type: "PONG", location: "background" });
+      return;
+    }
+
     if (message.type === "TRANSLATE_SUBTITLE_TRACK") {
+      const tabId = sender.tab?.id;
+      if (tabId === undefined) {
+        sendResponse({ type: "ERROR", message: "Missing source tab." });
+        return;
+      }
+      cancelSubtitleJob(tabId);
+      const controller = new AbortController();
+      subtitleJobs.set(tabId, { requestId: message.requestId, controller });
       scheduleNativeHostUpdateStatusRefresh(
         `${message.requestId}:native-host-update`
       );
@@ -692,7 +723,8 @@ chrome.runtime.onMessage.addListener(
             requestId: message.requestId,
             ...chunkResult
           });
-        }
+        },
+        controller.signal
       )
         .then((result) => {
           sendResponse({
@@ -710,6 +742,9 @@ chrome.runtime.onMessage.addListener(
             message: error instanceof Error ? error.message : "Unknown error",
             retryable: true
           });
+        })
+        .finally(() => {
+          if (subtitleJobs.get(tabId)?.controller === controller) subtitleJobs.delete(tabId);
         });
 
       return true;

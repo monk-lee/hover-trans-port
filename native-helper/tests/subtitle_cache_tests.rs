@@ -95,3 +95,15 @@ fn subtitle_cache_clear_returns_deleted_row_count() {
 
     assert_eq!(cache.clear().unwrap().deleted_rows, 2);
 }
+
+#[test]
+fn expired_subtitles_are_removed_before_lookup() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("cache.sqlite");
+    SqliteSubtitleTranslationCache::new(&path, || 0)
+        .write(&cache_key(), &source_cues(), &translated_cues())
+        .unwrap();
+    let later = SqliteSubtitleTranslationCache::new(&path, || 30 * 86_400_000);
+    assert!(later.lookup(&cache_key()).unwrap().is_none());
+    assert_eq!(later.clear().unwrap().deleted_rows, 0);
+}

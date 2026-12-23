@@ -100,7 +100,7 @@ const checks = [
     ]
   },
   {
-    path: "src/background/nativeClient.ts",
+    path: "src/background/nativeUpdate.ts",
     needles: [
       "NATIVE_HOST_UPDATE_STATUS_TIMEOUT_MS",
       "createNativeHostUpdateMetadata",
@@ -273,9 +273,9 @@ const alarmListenerText = extractBlock(
   "chrome.alarms.onAlarm.addListener",
   "src/background/service-worker.ts"
 );
-const nativeClientText = readText("src/background/nativeClient.ts");
+const nativeClientText = readText("src/background/nativeUpdate.ts");
 const optionsHtml = readText("src/options.html");
-const optionsMain = readText("src/options/main.ts");
+const optionsMain = readText("src/options/nativeHost.ts");
 const popupMain = readText("src/popup/main.ts");
 
 assertMatches(
@@ -359,25 +359,25 @@ assertMatches(
 assertMatches(
   nativeClientText,
   /checkNativeHostUpdateStatus[\s\S]*sendStatusCheckMessageWithRetry\(\s*request,\s*NATIVE_HOST_UPDATE_STATUS_TIMEOUT_MS\s*\)/u,
-  "src/background/nativeClient.ts",
+  "src/background/nativeUpdate.ts",
   "native host update status uses the update status timeout"
 );
 assertMatches(
   nativeClientText,
   /checkNativeHostUpdateStatus[\s\S]*response\?\.type === "ERROR"[\s\S]*response\.error === "INVALID_MESSAGE"[\s\S]*error: "INVALID_MESSAGE"[\s\S]*retryable: false[\s\S]*updateNativeHost/u,
-  "src/background/nativeClient.ts",
+  "src/background/nativeUpdate.ts",
   "generic ERROR INVALID_MESSAGE handling in update status path"
 );
 assertMatches(
   nativeClientText,
   /updateNativeHost[\s\S]*response\?\.type === "ERROR"[\s\S]*response\.error === "INVALID_MESSAGE"[\s\S]*error: "INVALID_MESSAGE"[\s\S]*retryable: false/u,
-  "src/background/nativeClient.ts",
+  "src/background/nativeUpdate.ts",
   "generic ERROR INVALID_MESSAGE handling in update apply path"
 );
 assertMatches(
   nativeClientText,
   /checkNativeHostUpdateStatus\(\s*requestId: string,\s*previousStatus\?: NativeHostUpdateStoredStatus\s*\)[\s\S]*createNativeHostUpdateMetadata/u,
-  "src/background/nativeClient.ts",
+  "src/background/nativeUpdate.ts",
   "update status metadata is created in native client"
 );
 
@@ -429,7 +429,7 @@ assertIncludes(
 assertMatches(
   optionsMain,
   /formatNativeHostUpdateStatusForUser\(\s*status,\s*navigator\.platform\s*\)/u,
-  "src/options/main.ts",
+  "src/options/nativeHost.ts",
   "Options formats manual update guidance with browser platform"
 );
 assertIncludes(

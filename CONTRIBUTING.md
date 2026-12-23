@@ -4,17 +4,9 @@ Thanks for helping improve HoverTransPort.
 
 ## Current Scope
 
-The current public preview is focused on:
+The unpacked Chrome MV3 extension supports Chrome on macOS, Linux and Windows, plus Aside on macOS. It translates selections, hovered blocks and YouTube caption tracks through the Rust Native Messaging helper. Providers include Codex CLI, Claude CLI, Gemini CLI, OpenCode CLI and Antigravity CLI.
 
-- macOS.
-- Chrome MV3.
-- Unpacked extension installation.
-- Codex CLI provider.
-- Selection and hover block translation.
-- Native host diagnostics.
-- Privacy and security documentation.
-
-Please open an issue before starting large changes such as new providers, installers, Chrome Web Store packaging, or cross-platform native host work.
+Please open an issue before adding another provider, installer, browser target or distribution channel.
 
 ## Development Setup
 
@@ -35,6 +27,7 @@ For native host testing:
 
 ```bash
 pnpm build
+pnpm helper:build:release
 pnpm native:install
 ```
 
@@ -44,7 +37,10 @@ Run before opening a pull request:
 
 ```bash
 pnpm verify
+pnpm dev:check
 ```
+
+The runtime checks exercise the built extension with fake Chrome APIs and local provider fixtures. The development check runs the file watcher against a temporary copy, changes a content-script dependency and validates both builds. These checks do not require a live provider account.
 
 If your change touches native host install behavior, also manually test:
 

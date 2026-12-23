@@ -1,13 +1,13 @@
 # Privacy
 
-HoverTransPort translates text only when you explicitly request it with the configured trigger.
+HoverTransPort requests translations when you use the configured hotkey or accept the YouTube subtitle prompt. While enabled, it can fetch caption tracks from YouTube and check the local cache before you accept. Switching videos or disabling the extension stops further segments. Requests already sent to a provider can complete and may populate the local cache if caching was enabled.
 
 ## What The Extension Processes
 
-When you press and release the left Control key by itself, the extension may process:
+When you use your hotkey (left Control by default), the extension may process:
 
 - The current selected text, if there is an active selection.
-- Otherwise, readable text from the hovered page block.
+- Otherwise, readable text from the hovered page block. Hover extraction skips form controls, editable content, scripts, styles, and elements hidden with the hidden attribute or common CSS visibility rules.
 - Extension settings stored in Chrome local storage.
 - Native host diagnostic responses.
 - Target metadata used to place or render the requested translation, such as page URL, page title, anchor rectangle, source element metadata, and inline annotation markers.
@@ -46,7 +46,16 @@ The native helper may store successful translations in a local SQLite cache. The
 ~/.hover-trans-port/cache.sqlite
 ```
 
-Cached entries include the normalized source text and translated text. They are stored locally in plaintext SQLite unless you disable or clear the cache.
+Cached entries include the normalized source text and translated text. They are stored locally in plaintext SQLite. Disabling caching stops new lookups and writes for subsequent translations. Use Clear cache to remove existing entries.
+
+On lookup or write, the helper removes entries from the accessed cache that have not been used for 30 days. On write it retains the most recently used entries up to both limits below.
+
+| Cache | Entries | Source and translation payload |
+| --- | ---: | ---: |
+| Web text | 5,000 | 32 MiB |
+| Subtitle segments and whole tracks combined | 500 | 128 MiB |
+
+The byte limits include the serialized caption data. SQLite indexes, metadata and reusable free pages can make the database file larger. There is no scheduled deletion while the cache is idle.
 
 The cache key includes provider, model, target language, and normalized source text.
 

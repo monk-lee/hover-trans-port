@@ -570,6 +570,7 @@ assert(
   "YouTube subtitle refresh calls should use a safe rejection wrapper"
 );
 
+writeFileSync(join(tempSharedDir, "requestId.js"), transpile("src/shared/requestId.ts"));
 writeFileSync(join(tempSharedDir, "providers.js"), transpile("src/shared/providers.ts"));
 writeFileSync(
   join(tempSharedDir, "hotkeys.js"),
@@ -609,8 +610,19 @@ writeFileSync(
   ])
 );
 writeFileSync(
+  join(tempContentDir, "youtubeSubtitleSource.js"),
+  transpile("src/content/youtubeSubtitleSource.ts", [
+    ["../shared/youtubeSubtitles", "../shared/youtubeSubtitles.js"],
+    ["./youtubeTranscriptFetch", "./youtubeTranscriptFetch.js"]
+  ])
+);
+writeFileSync(join(tempContentDir, "youtubePlayer.js"), transpile("src/content/youtubePlayer.ts"));
+writeFileSync(
   join(tempContentDir, "youtubeSubtitleSession.js"),
   transpile("src/content/youtubeSubtitleSession.ts", [
+    ["../shared/requestId", "../shared/requestId.js"],
+    ["./youtubePlayer", "./youtubePlayer.js"],
+    ["./youtubeSubtitleSource", "./youtubeSubtitleSource.js"],
     ["../shared/options", "../shared/options.js"],
     ["../shared/youtubeSubtitles", "../shared/youtubeSubtitles.js"],
     ["./youtubeCaptionTracks", "./youtubeCaptionTracks.js"],
@@ -625,14 +637,45 @@ try {
     pathToFileURL(join(tempContentDir, "youtubeSubtitleSession.js")).href
   );
 
+  let pendingSignal;
+  let finishPrefetch;
+  let trackAttempts = 0;
+  const pendingSession = new YouTubeSubtitleSession({
+    getPlayerResponse: () => fallbackPlayerResponseFixture,
+    fetchTranscript: (_track, signal) => {
+      trackAttempts++;
+      pendingSignal = signal;
+      return new Promise(resolve => { finishPrefetch = resolve; });
+    }
+  });
+  const prefetch = pendingSession.refresh();
+  await flushPromises();
+  pendingSession.stop();
+  assert(pendingSignal.aborted, "disabling should abort an in-flight transcript fetch");
+  finishPrefetch([]);
+  await prefetch;
+  assert(trackAttempts === 1, "a canceled prefetch must not start a fallback track");
+  sentMessages.length = 0;
+
+  let prefetchCount = 0;
   const session = new YouTubeSubtitleSession({
     getPlayerResponse: () => playerResponseFixture,
-    fetchTranscript: async () => [
-      { id: "cue-0", startMs: 0, endMs: 1000, text: "Hello" }
-    ]
+    fetchTranscript: async () => {
+      prefetchCount++;
+      return [{ id: "cue-0", startMs: 0, endMs: 1000, text: "Hello" }];
+    }
   });
 
+  chrome.storage.local.get = async () => ({ hoverTransPort: { enabled: false } });
   await session.refresh();
+  await session.acceptTranslation();
+  assert(prefetchCount === 0 && sentMessages.length === 0, "disabled session must do no work");
+  chrome.storage.local.get = defaultStorageGet;
+  await Promise.all([session.refresh(), session.refresh()]);
+  for (let index = 0; index < 10; index++) await session.refresh();
+  assert(prefetchCount === 1, "same-source refreshes must reuse the transcript");
+  assert(sentMessages.filter(m => m.type === "GET_SUBTITLE_TRANSLATION_CACHE").length === 1,
+    "same-source refreshes must reuse the cache result");
   assert(
     sentMessages.some((message) => message.type === "GET_SUBTITLE_TRANSLATION_CACHE"),
     "session should check cache after transcript hash exists"
@@ -865,8 +908,28 @@ try {
       .getAttribute("data-hover-trans-port-status") === "loading",
     "refresh during subtitle translation should not replace loading with the prompt"
   );
+  video.pause();
   resolveSlowTranslation();
   await loadingPromise;
+  assert(video.paused, "the final result must not undo a user pause after the first chunk");
+
+  const oldJob = loadingSession.acceptTranslation();
+  await flushPromises();
+  const oldId = sentMessages.findLast(m => m.type === "TRANSLATE_SUBTITLE_TRACK").requestId;
+  location.href = "https://www.youtube.com/watch?v=other";
+  await loadingSession.refresh();
+  assert(sentMessages.some(m => m.type === "CANCEL_SUBTITLE_TRANSLATION" && m.requestId === oldId),
+    "navigation should cancel the old background job");
+  chrome.runtime.dispatchMessage({
+    type: "SUBTITLE_TRANSLATION_CHUNK_RESULT", requestId: oldId, currentChunk: 1, totalChunks: 2,
+    cues: [{ id: "cue-0", startMs: 0, endMs: 1000, translatedText: "obsolete" }]
+  });
+  assert(!captionContainer.textContent.includes("obsolete"), "late chunks must be discarded");
+  resolveSlowTranslation();
+  await oldJob;
+  assert(video.paused && !captionContainer.textContent.includes("안녕"),
+    "late completion must not play the next video or overlay old captions");
+  location.href = "https://www.youtube.com/watch?v=abc123";
   global.chrome.runtime.sendMessage = defaultSendMessage;
 
   let pausedFirstChunkRequestId = null;
@@ -1519,6 +1582,7 @@ try {
     "accept should absorb extension context invalidation"
   );
   global.chrome.runtime.sendMessage = defaultSendMessage;
+  console.log("youtube-subtitle-session-check: playback, cancellation and source reuse passed.");
 } finally {
   rmSync(tempDir, { recursive: true, force: true });
 }

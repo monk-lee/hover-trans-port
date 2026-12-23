@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
 
+use crate::cache_policy::SUBTITLES;
 use rusqlite::types::Type;
 use rusqlite::{params, Connection};
 
@@ -53,6 +54,7 @@ where
 
     pub fn lookup(&self, key: &SubtitleCacheKey) -> rusqlite::Result<Option<SubtitleCacheHit>> {
         let connection = self.open()?;
+        SUBTITLES.expire(&connection, (self.now)())?;
         let mut statement = connection.prepare(
             "
             SELECT translated_cues_json
@@ -123,7 +125,8 @@ where
         source_cues: &[SubtitleCue],
         translated_cues: &[TranslatedSubtitleCue],
     ) -> rusqlite::Result<()> {
-        let connection = self.open()?;
+        let mut db = self.open()?;
+        let connection = db.transaction()?;
         let timestamp = (self.now)();
         let source_cues_json = serde_json::to_string(source_cues)
             .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
@@ -175,7 +178,8 @@ where
             ],
         )?;
 
-        Ok(())
+        SUBTITLES.prune(&connection, timestamp)?;
+        connection.commit()
     }
 
     pub fn clear(&self) -> rusqlite::Result<ClearResult> {

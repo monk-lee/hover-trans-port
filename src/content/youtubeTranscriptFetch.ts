@@ -32,6 +32,7 @@ type TranscriptPanelDebugLogger = (
 ) => void;
 
 type TranscriptPanelFetchOptions = {
+  signal?: AbortSignal;
   onDebug?: TranscriptPanelDebugLogger;
   timeoutMs?: number;
 };
@@ -135,9 +136,11 @@ export function parseYouTubeXmlTranscript(text: string): YouTubeSubtitleCue[] {
 }
 
 export async function fetchYouTubeTranscript(
-  track: YouTubeCaptionTrack
+  track: YouTubeCaptionTrack,
+  signal?: AbortSignal
 ): Promise<YouTubeSubtitleCue[]> {
   const response = await fetch(withJson3Format(track.baseUrl), {
+    signal,
     credentials: "include"
   });
 
@@ -155,7 +158,7 @@ export async function fetchYouTubeTranscript(
     : parseYouTubeXmlTranscript(text);
 }
 
-export async function fetchYouTubeTranscriptPanel(): Promise<YouTubeSubtitleCue[]> {
+export async function fetchYouTubeTranscriptPanel(signal?: AbortSignal): Promise<YouTubeSubtitleCue[]> {
   const request = readTranscriptPanelRequest();
 
   if (!request) {
@@ -167,6 +170,7 @@ export async function fetchYouTubeTranscriptPanel(): Promise<YouTubeSubtitleCue[
       request.apiKey
     )}&prettyPrint=false`,
     {
+      signal,
       method: "POST",
       credentials: "include",
       headers: createInnertubeHeaders(request.context),
@@ -238,6 +242,7 @@ export function parseYouTubeInnertubeTranscript(
 export async function fetchYouTubeTranscriptFromTranscriptPanel(
   options: TranscriptPanelFetchOptions = {}
 ): Promise<YouTubeSubtitleCue[]> {
+  options.signal?.throwIfAborted();
   const existingCues = parseYouTubeTranscriptPanelDocument();
   options.onDebug?.("youtube.subtitle.panel_dom_existing", {
     cueCount: existingCues.length,
@@ -249,7 +254,7 @@ export async function fetchYouTubeTranscriptFromTranscriptPanel(
     return existingCues;
   }
 
-  const openResult = await openYouTubeTranscriptPanel();
+  const openResult = await openYouTubeTranscriptPanel(options.signal);
   options.onDebug?.("youtube.subtitle.panel_dom_open", openResult);
 
   if (!openResult.opened) {
@@ -257,6 +262,7 @@ export async function fetchYouTubeTranscriptFromTranscriptPanel(
   }
 
   const panelCues = await waitForTranscriptPanelCues(options);
+  options.signal?.throwIfAborted();
   options.onDebug?.(
     "youtube.subtitle.panel_dom_close",
     closeYouTubeTranscriptPanel()
@@ -319,7 +325,7 @@ function dedupeTranscriptPanelSegments(
   return deduped;
 }
 
-async function openYouTubeTranscriptPanel(): Promise<TranscriptPanelOpenResult> {
+async function openYouTubeTranscriptPanel(signal?: AbortSignal): Promise<TranscriptPanelOpenResult> {
   const transcriptButtonClick = clickButtonMatchingText(
     TRANSCRIPT_BUTTON_TEXT_PATTERN
   );
@@ -337,6 +343,7 @@ async function openYouTubeTranscriptPanel(): Promise<TranscriptPanelOpenResult> 
 
   if (showMoreClick.clicked) {
     await delay(200);
+    signal?.throwIfAborted();
     const expandedTranscriptButtonClick = clickButtonMatchingText(
       TRANSCRIPT_BUTTON_TEXT_PATTERN
     );
@@ -370,6 +377,7 @@ async function waitForTranscriptPanelCues(
   let pollCount = 0;
 
   while (Date.now() - startedAt < timeoutMs) {
+    options.signal?.throwIfAborted();
     pollCount += 1;
     const cues = parseYouTubeTranscriptPanelDocument();
 

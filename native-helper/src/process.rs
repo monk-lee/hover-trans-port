@@ -2,9 +2,10 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::process::{ChildStderr, ChildStdout, Command, Stdio};
+use std::process::{Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use wait_timeout::ChildExt;
 
@@ -120,37 +121,39 @@ pub fn run_process(request: ProcessRequest) -> Result<ProcessOutput, ProviderErr
         .map_err(|error| ProviderError::SpawnFailed {
             message: error.to_string(),
         })?;
-    let stdout_reader = read_stdout(child.stdout.take().ok_or_else(|| {
-        ProviderError::Output(output_error("Provider stdout pipe was not available."))
-    })?);
-    let stderr_reader = read_stderr(child.stderr.take().ok_or_else(|| {
-        ProviderError::Output(output_error("Provider stderr pipe was not available."))
-    })?);
+    // Drain both streams concurrently. A descendant can keep a pipe open
+    // even after the provider exits, so all I/O shares the process deadline.
+    let timeout = Duration::from_millis(request.timeout_ms);
+    let remaining = || timeout.saturating_sub(started.elapsed());
+    let stdout = read_pipe(child.stdout.take().expect("piped stdout"));
+    let stderr = read_pipe(child.stderr.take().expect("piped stderr"));
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    let input = request.stdin;
+    let written = run_io(move || stdin.write_all(input.as_bytes()));
 
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(request.stdin.as_bytes())
-            .map_err(ProviderError::Output)?;
+    let status = match child.wait_timeout(remaining()) {
+        Ok(Some(status)) => status,
+        result => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(match result {
+                Err(error) => ProviderError::Output(error),
+                _ => ProviderError::Timeout {
+                    elapsed_ms: elapsed_ms(started),
+                },
+            });
+        }
+    };
+
+    let stdout = String::from_utf8_lossy(&collect_io(stdout, started, timeout)?).into_owned();
+    let stderr = String::from_utf8_lossy(&collect_io(stderr, started, timeout)?).into_owned();
+    if status.success() {
+        collect_io(written, started, timeout)?;
     }
-
-    let timeout = std::time::Duration::from_millis(request.timeout_ms);
-    let status = child.wait_timeout(timeout).map_err(ProviderError::Output)?;
-
-    if status.is_none() {
-        let _ = child.kill();
-        let _ = child.wait();
-        drop(stdout_reader);
-        drop(stderr_reader);
-        return Err(ProviderError::Timeout {
-            elapsed_ms: elapsed_ms(started),
-        });
-    }
-
     let elapsed_ms = elapsed_ms(started);
-    let stdout = String::from_utf8_lossy(&collect_reader(stdout_reader)?).into_owned();
-    let stderr = String::from_utf8_lossy(&collect_reader(stderr_reader)?).into_owned();
-    let status = status.expect("checked status above");
-
+    if started.elapsed() >= timeout {
+        return Err(ProviderError::Timeout { elapsed_ms });
+    }
     if !status.success() {
         return Err(ProviderError::ExitNonzero {
             exit_code: status.code(),
@@ -167,36 +170,38 @@ pub fn run_process(request: ProcessRequest) -> Result<ProcessOutput, ProviderErr
     })
 }
 
-fn read_stdout(pipe: ChildStdout) -> thread::JoinHandle<std::io::Result<Vec<u8>>> {
-    read_pipe(pipe)
-}
-
-fn read_stderr(pipe: ChildStderr) -> thread::JoinHandle<std::io::Result<Vec<u8>>> {
-    read_pipe(pipe)
-}
-
-fn read_pipe<R>(mut pipe: R) -> thread::JoinHandle<std::io::Result<Vec<u8>>>
-where
-    R: Read + Send + 'static,
-{
+fn run_io<T: Send + 'static>(
+    action: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> Receiver<std::io::Result<T>> {
+    let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
+        let _ = sender.send(action());
+    });
+    receiver
+}
+
+fn read_pipe(mut pipe: impl Read + Send + 'static) -> Receiver<std::io::Result<Vec<u8>>> {
+    run_io(move || {
         let mut output = Vec::new();
         pipe.read_to_end(&mut output)?;
         Ok(output)
     })
 }
 
-fn collect_reader(
-    reader: thread::JoinHandle<std::io::Result<Vec<u8>>>,
-) -> Result<Vec<u8>, ProviderError> {
-    reader
-        .join()
-        .map_err(|_| ProviderError::Output(output_error("Provider output reader panicked.")))?
-        .map_err(ProviderError::Output)
-}
-
-fn output_error(message: &str) -> std::io::Error {
-    std::io::Error::new(std::io::ErrorKind::Other, message)
+fn collect_io<T>(
+    receiver: Receiver<std::io::Result<T>>,
+    started: Instant,
+    timeout: Duration,
+) -> Result<T, ProviderError> {
+    match receiver.recv_timeout(timeout.saturating_sub(started.elapsed())) {
+        Ok(result) => result.map_err(ProviderError::Output),
+        Err(RecvTimeoutError::Timeout) => Err(ProviderError::Timeout {
+            elapsed_ms: elapsed_ms(started),
+        }),
+        Err(RecvTimeoutError::Disconnected) => Err(ProviderError::Output(std::io::Error::other(
+            "Provider I/O worker stopped.",
+        ))),
+    }
 }
 
 fn elapsed_ms(started: Instant) -> u64 {

@@ -95,3 +95,23 @@ fn make_executable(path: &Path) {
     permissions.set_mode(0o755);
     fs::set_permissions(path, permissions).unwrap();
 }
+
+#[test]
+fn deadline_covers_inherited_pipes_and_blocked_stdin() {
+    for (script, stdin) in [
+        ("/bin/sleep 2 & echo done; exit 0", String::new()),
+        ("exec /bin/sleep 2", "a".repeat(1024 * 1024)),
+    ] {
+        let started = std::time::Instant::now();
+        let result = run_process(ProcessRequest {
+            executable: "/bin/sh".into(),
+            args: vec!["-c".into(), script.into()],
+            cwd: None,
+            env: BTreeMap::new(),
+            stdin,
+            timeout_ms: 200,
+        });
+        assert!(matches!(result, Err(ProviderError::Timeout { .. })));
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    }
+}

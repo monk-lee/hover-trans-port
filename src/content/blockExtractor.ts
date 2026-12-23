@@ -1,6 +1,6 @@
 import type { TranslationTarget } from "../shared/messages";
 import {
-  INLINE_TRANSLATION_SELECTOR,
+  isExcludedFromHover,
   serializeElementWithInlineAnnotations
 } from "./inlineAnnotations";
 import { getSourceElementDescriptor } from "./sourceElement";
@@ -16,20 +16,6 @@ function rectToAnchorRect(rect: DOMRect): TranslationTarget["anchorRect"] {
   };
 }
 
-function hasContentEditableAncestor(element: Element): boolean {
-  let current: Element | null = element;
-
-  while (current) {
-    if (current instanceof HTMLElement && current.isContentEditable) {
-      return true;
-    }
-
-    current = current.parentElement;
-  }
-
-  return false;
-}
-
 export function getHoverBlockTarget(
   element: Element | null
 ): TranslationTarget | null {
@@ -37,13 +23,10 @@ export function getHoverBlockTarget(
     return null;
   }
 
-  if (
-    hasContentEditableAncestor(element) ||
-    element.closest(
-      `script, style, noscript, input, textarea, select, [data-hover-trans-port-bubble], ${INLINE_TRANSLATION_SELECTOR}`
-    )
-  ) {
-    return null;
+  for (let parent = element.parentElement; parent; parent = parent.parentElement) {
+    if (isExcludedFromHover(parent)) {
+      return null;
+    }
   }
 
   const { text, inlineAnnotations } =
