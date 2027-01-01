@@ -118,7 +118,7 @@ jobs:
           test -f "$NATIVE_DIR/checksums.txt"
           test -f "$NATIVE_DIR/hover-trans-port-helper-macos-arm64"
           test -f "$NATIVE_DIR/hover-trans-port-helper-macos-x64"
-          test -f "$NATIVE_DIR/hover-trans-port-native-host-macos-0.2.23.tar.gz"
+          test -f "$NATIVE_DIR/hover-trans-port-native-host-macos-0.2.24.tar.gz"
 
           (
             cd "$NATIVE_DIR"
@@ -138,7 +138,7 @@ jobs:
             build/native-host-release-assets/macos/checksums.txt
             build/native-host-release-assets/macos/hover-trans-port-helper-macos-arm64
             build/native-host-release-assets/macos/hover-trans-port-helper-macos-x64
-            build/native-host-release-assets/macos/hover-trans-port-native-host-macos-0.2.23.tar.gz
+            build/native-host-release-assets/macos/hover-trans-port-native-host-macos-0.2.24.tar.gz
 
   build-native-linux:
     name: Build native host Linux
@@ -197,7 +197,7 @@ jobs:
           test -f "$NATIVE_DIR/checksums.txt"
           test -f "$NATIVE_DIR/hover-trans-port-helper-linux-x64"
           test -f "$NATIVE_DIR/hover-trans-port-helper-linux-arm64"
-          test -f "$NATIVE_DIR/hover-trans-port-native-host-linux-0.2.23.tar.gz"
+          test -f "$NATIVE_DIR/hover-trans-port-native-host-linux-0.2.24.tar.gz"
 
           (
             cd "$NATIVE_DIR"
@@ -213,7 +213,7 @@ jobs:
             build/native-host-release-assets/linux/checksums.txt
             build/native-host-release-assets/linux/hover-trans-port-helper-linux-x64
             build/native-host-release-assets/linux/hover-trans-port-helper-linux-arm64
-            build/native-host-release-assets/linux/hover-trans-port-native-host-linux-0.2.23.tar.gz
+            build/native-host-release-assets/linux/hover-trans-port-native-host-linux-0.2.24.tar.gz
 
   build-native-windows:
     name: Build native host Windows
@@ -287,7 +287,7 @@ jobs:
             "checksums.txt",
             "hover-trans-port-helper-windows-x64.exe",
             "hover-trans-port-helper-windows-arm64.exe",
-            "hover-trans-port-native-host-windows-0.2.23.zip"
+            "hover-trans-port-native-host-windows-0.2.24.zip"
           ) | ForEach-Object {
             $assetPath = Join-Path $nativeDir $_
             if (-not (Test-Path -LiteralPath $assetPath)) {
@@ -314,7 +314,7 @@ jobs:
             build/native-host-release-assets/windows/checksums.txt
             build/native-host-release-assets/windows/hover-trans-port-helper-windows-x64.exe
             build/native-host-release-assets/windows/hover-trans-port-helper-windows-arm64.exe
-            build/native-host-release-assets/windows/hover-trans-port-native-host-windows-0.2.23.zip
+            build/native-host-release-assets/windows/hover-trans-port-native-host-windows-0.2.24.zip
 
   publish:
     name: Publish GitHub Release
@@ -357,9 +357,9 @@ jobs:
           cp "$ARTIFACT_DIR/native-host-linux/hover-trans-port-helper-linux-x64" "$RELEASE_DIR/hover-trans-port-helper-linux-x64"
           cp "$ARTIFACT_DIR/native-host-windows/hover-trans-port-helper-windows-arm64.exe" "$RELEASE_DIR/hover-trans-port-helper-windows-arm64.exe"
           cp "$ARTIFACT_DIR/native-host-windows/hover-trans-port-helper-windows-x64.exe" "$RELEASE_DIR/hover-trans-port-helper-windows-x64.exe"
-          cp "$ARTIFACT_DIR/native-host-macos/hover-trans-port-native-host-macos-0.2.23.tar.gz" "$RELEASE_DIR/hover-trans-port-native-host-macos-0.2.23.tar.gz"
-          cp "$ARTIFACT_DIR/native-host-linux/hover-trans-port-native-host-linux-0.2.23.tar.gz" "$RELEASE_DIR/hover-trans-port-native-host-linux-0.2.23.tar.gz"
-          cp "$ARTIFACT_DIR/native-host-windows/hover-trans-port-native-host-windows-0.2.23.zip" "$RELEASE_DIR/hover-trans-port-native-host-windows-0.2.23.zip"
+          cp "$ARTIFACT_DIR/native-host-macos/hover-trans-port-native-host-macos-0.2.24.tar.gz" "$RELEASE_DIR/hover-trans-port-native-host-macos-0.2.24.tar.gz"
+          cp "$ARTIFACT_DIR/native-host-linux/hover-trans-port-native-host-linux-0.2.24.tar.gz" "$RELEASE_DIR/hover-trans-port-native-host-linux-0.2.24.tar.gz"
+          cp "$ARTIFACT_DIR/native-host-windows/hover-trans-port-native-host-windows-0.2.24.zip" "$RELEASE_DIR/hover-trans-port-native-host-windows-0.2.24.zip"
           cp "$ARTIFACT_DIR/extension/hover-trans-port-extension-${TAG_NAME}.zip" "$RELEASE_DIR/hover-trans-port-extension-${TAG_NAME}.zip"
 
           (
@@ -375,9 +375,9 @@ jobs:
               hover-trans-port-helper-linux-x64 \
               hover-trans-port-helper-windows-arm64.exe \
               hover-trans-port-helper-windows-x64.exe \
-              hover-trans-port-native-host-macos-0.2.23.tar.gz \
-              hover-trans-port-native-host-linux-0.2.23.tar.gz \
-              hover-trans-port-native-host-windows-0.2.23.zip \
+              hover-trans-port-native-host-macos-0.2.24.tar.gz \
+              hover-trans-port-native-host-linux-0.2.24.tar.gz \
+              hover-trans-port-native-host-windows-0.2.24.zip \
               "hover-trans-port-extension-${TAG_NAME}.zip" > checksums.txt
           )
 
@@ -392,11 +392,17 @@ jobs:
 
           New in this version
 
-          - Inline translations and YouTube subtitles use GPT-6 Luna, Claude Haiku, or Gemini 3.5 Flash-Lite with medium reasoning when supported.
-          - OpenCode 1.x selects the lowest listed combined input and output rate among text models with a medium variant. Antigravity prefers a listed Gemini Flash medium model. Both use the configured CLI default when no match is available.
-          - Saved model choices are respected. Use Reset under Options → Translation Provider to use the current recommendation.
+          - Hover translation skips hidden and editable text. Press the hotkey again to retry a failed selection translation.
+          - Popup and Options changes stay in sync. Changing the target language, provider or model clears outdated results.
+          - YouTube reuses the transcript and cache result for the same video and settings. Changing videos or disabling the extension stops further subtitle requests. A request already sent to a CLI can finish.
+          - Pausing after the first subtitle segment now keeps the video paused when translation finishes.
+          - The native helper applies a shared timeout to CLI execution and I/O and safely truncates multilingual debug logs.
+          - Cache lookups and writes remove entries unused for 30 days. Writes keep up to 5,000 text entries (32 MiB) and 500 subtitle entries (128 MiB), measured by source and translated data.
+          - Updated Vite and its dependencies to address security advisories. Content scripts now rebuild in watch mode, with polling on macOS.
 
-          To update from v0.2.22, extract the new extension ZIP over your unpacked extension folder, reload it in Chrome, and update the Native Host from Options.
+          To update from v0.2.23, extract the new extension ZIP over your unpacked extension folder, reload it in Chrome, and update the Native Host from Options.
+
+          Supported providers include Codex CLI, Claude CLI, Gemini CLI, OpenCode CLI and Antigravity CLI.
 
           Assets:
           - install.sh: macOS/Linux native host installer
@@ -410,9 +416,9 @@ jobs:
           - hover-trans-port-helper-linux-x64: Linux x64 native helper
           - hover-trans-port-helper-windows-arm64.exe: Windows ARM64 native helper
           - hover-trans-port-helper-windows-x64.exe: Windows x64 native helper
-          - hover-trans-port-native-host-macos-0.2.23.tar.gz: inspect-first macOS native host package
-          - hover-trans-port-native-host-linux-0.2.23.tar.gz: inspect-first Linux native host package
-          - hover-trans-port-native-host-windows-0.2.23.zip: inspect-first Windows native host package
+          - hover-trans-port-native-host-macos-0.2.24.tar.gz: inspect-first macOS native host package
+          - hover-trans-port-native-host-linux-0.2.24.tar.gz: inspect-first Linux native host package
+          - hover-trans-port-native-host-windows-0.2.24.zip: inspect-first Windows native host package
           - hover-trans-port-extension-${TAG_NAME}.zip: unpacked Chrome extension package built from dist/
 
           Highlights:
@@ -458,9 +464,9 @@ jobs:
           test -f "$RELEASE_DIR/hover-trans-port-helper-linux-x64"
           test -f "$RELEASE_DIR/hover-trans-port-helper-windows-arm64.exe"
           test -f "$RELEASE_DIR/hover-trans-port-helper-windows-x64.exe"
-          test -f "$RELEASE_DIR/hover-trans-port-native-host-macos-0.2.23.tar.gz"
-          test -f "$RELEASE_DIR/hover-trans-port-native-host-linux-0.2.23.tar.gz"
-          test -f "$RELEASE_DIR/hover-trans-port-native-host-windows-0.2.23.zip"
+          test -f "$RELEASE_DIR/hover-trans-port-native-host-macos-0.2.24.tar.gz"
+          test -f "$RELEASE_DIR/hover-trans-port-native-host-linux-0.2.24.tar.gz"
+          test -f "$RELEASE_DIR/hover-trans-port-native-host-windows-0.2.24.zip"
           test -f "$EXTENSION_ZIP"
           test -f build/release/release-notes.md
 
@@ -487,9 +493,9 @@ jobs:
             "$RELEASE_DIR/hover-trans-port-helper-linux-x64" \
             "$RELEASE_DIR/hover-trans-port-helper-windows-arm64.exe" \
             "$RELEASE_DIR/hover-trans-port-helper-windows-x64.exe" \
-            "$RELEASE_DIR/hover-trans-port-native-host-macos-0.2.23.tar.gz" \
-            "$RELEASE_DIR/hover-trans-port-native-host-linux-0.2.23.tar.gz" \
-            "$RELEASE_DIR/hover-trans-port-native-host-windows-0.2.23.zip" \
+            "$RELEASE_DIR/hover-trans-port-native-host-macos-0.2.24.tar.gz" \
+            "$RELEASE_DIR/hover-trans-port-native-host-linux-0.2.24.tar.gz" \
+            "$RELEASE_DIR/hover-trans-port-native-host-windows-0.2.24.zip" \
             "$EXTENSION_ZIP" \
             --verify-tag \
             --latest \

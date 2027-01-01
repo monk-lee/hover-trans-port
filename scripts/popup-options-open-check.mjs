@@ -333,17 +333,17 @@ try {
       failureCount: 0,
       ok: true,
       installedVersion: "0.2.5",
-      latestVersion: "0.2.23",
-      latestTag: "v0.2.23",
+      latestVersion: "0.2.24",
+      latestTag: "v0.2.24",
       updateAvailable: true,
-      releaseUrl: "https://github.com/monk-lee/hover-trans-port/releases/tag/v0.2.23"
+      releaseUrl: "https://github.com/monk-lee/hover-trans-port/releases/tag/v0.2.24"
     },
     "update-available"
   );
 
   assertEqual(
     updateAvailableElements.get("#status-detail").textContent,
-    "Native Host 0.2.5 -> 0.2.23. Open Options to update.",
+    "Native Host 0.2.5 -> 0.2.24. Open Options to update.",
     "popup update available detail is compact"
   );
   assertEqual(

@@ -55,8 +55,8 @@ User-facing docs prefer `install.sh` for macOS/Linux and `install.ps1` for Windo
 The macOS tarball form is also supported:
 
 ```bash
-tar -xzf hover-trans-port-native-host-macos-0.2.23.tar.gz
-cd hover-trans-port-native-host-macos-0.2.23
+tar -xzf hover-trans-port-native-host-macos-0.2.24.tar.gz
+cd hover-trans-port-native-host-macos-0.2.24
 bash install.sh install
 ```
 
